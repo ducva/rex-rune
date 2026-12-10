@@ -81,6 +81,7 @@ sha2 = "0.10"
 ureq = { version = "3.5.0", default-features = false, features = ["rustls"] }
 url = "2"
 unicode-segmentation = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

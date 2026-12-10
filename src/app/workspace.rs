@@ -207,6 +207,8 @@ pub struct Workspace {
     pub launch_saved_font: String,
     pub fonts: super::font_picker::FontState,
     pub title: String,
+    /// The path last opened with Open Markdown file…, this launch only.
+    pub last_markdown: Option<String>,
     #[cfg(test)]
     pub opened_links: Vec<String>,
     #[cfg(test)]
@@ -461,6 +463,7 @@ impl Workspace {
             launch_saved_font,
             fonts,
             title: "Rex".into(),
+            last_markdown: None,
             #[cfg(test)]
             opened_links: Vec::new(),
             #[cfg(test)]
@@ -3411,6 +3414,12 @@ impl Workspace {
                     super::downloads::folder_error(&values[0]).map(str::to_owned)
                 } else if let Form::SshAgentSocket = form {
                     super::ssh_agent::validate_socket_form(&values[0]).err()
+                } else if let Form::MarkdownFile = form {
+                    // Success replaces the form with the viewer; a failure stays on the form.
+                    match self.open_markdown(&values[0]) {
+                        Ok(()) => return,
+                        Err(error) => Some(error),
+                    }
                 } else if let Form::RenameWorkspace(_) = form {
                     values
                         .first()
@@ -3536,6 +3545,8 @@ impl Workspace {
                         self.save();
                     }
                     Form::DownloadFolder => self.set_download_folder(&values[0]),
+                    // Handled before the form closes.
+                    Form::MarkdownFile => {}
                     Form::SshAgentSocket => {
                         if let Ok(socket) = super::ssh_agent::validate_socket_form(&values[0]) {
                             self.select_ssh_agent(rex_rune::settings::ssh::SshAgent::Socket(

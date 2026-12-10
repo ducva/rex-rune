@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Markdown viewer:** **Open Markdown file…** in Commands asks for a path (absolute or starting with `~/`) and shows that file from this computer in a read-only dialog: headings, paragraphs with bold, italic, strikethrough, inline code and links, numbered, bulleted and task lists, block quotes, code blocks, rules and tables with their column alignment, parsed as CommonMark with GitHub's tables, strikethrough and task lists by [`pulldown-cmark`](https://crates.io/crates/pulldown-cmark). It reads at most 1 MiB of UTF-8 text and draws at most 4000 blocks, saying so when it stops early; a path it cannot read stays on the form with the reason. Nothing in the document runs or loads: raw HTML is shown as text, images as their alt text, and links are listed at the end, where only `http`, `https` and `mailto` ones get an Open button, used only when pressed. Nothing is sent to any host and no terminal is touched. The action is `client.markdown.open`, unbound and local-only.
+
 ## 0.19.0 - 2026-12-12
 
 Group tabs by state and find terminals across connected machines, including unnamed tabs (#276, #342, #343, #347). Switch back to a session already open on another host without the 150 ms pause (#345, #349). You can also turn on terminal ligatures at zero character spacing (#328, #335) and hide toolbar buttons to make room for tabs (#323, #332). With toolbar buttons hidden, the experimental Split workspace button keeps its divider beside right-side window buttons (#333, #334). This release keeps CJK and fallback glyphs centred at non-zero Character spacing (#337, #344), marks the host filter in Commands with a chevron (#348), and advances Rune from `9917f7d5` to `541435f0` (#331, #336, #346).

@@ -37,6 +37,7 @@ mod server_tailscale;
 mod sounds;
 pub use notify::notify_restart_failure;
 mod host_key;
+mod markdown_view;
 mod pair_device;
 mod pane_focus;
 mod pane_header;
@@ -202,6 +203,12 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 unreachable!()
             };
             Some(pair_device::dialog(s, d, viewport, cx.env().scale * scale))
+        }
+        Some(panel) if matches!(panel.kind, panel::PanelKind::Markdown(_)) => {
+            let panel::PanelKind::Markdown(v) = &panel.kind else {
+                unreachable!()
+            };
+            Some(markdown_view::dialog(s, v, viewport))
         }
         Some(panel) if matches!(panel.kind, panel::PanelKind::Prompt(_)) => {
             Some(prompts::dialog(s, viewport))

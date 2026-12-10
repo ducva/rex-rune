@@ -192,7 +192,7 @@ impl Intent {
                 | Intent::Switcher
                 | Intent::OpenHostFilter
                 | Intent::ClientAction(
-                    "client.settings" | "session.switch" | super::activity_list::ACTION | super::ports::ACTION | super::program_resume::ACTION | super::about::ABOUT | super::recorder::EDIT,
+                    "client.settings" | "session.switch" | super::activity_list::ACTION | super::ports::ACTION | super::program_resume::ACTION | super::about::ABOUT | super::markdown_view::ACTION | super::recorder::EDIT,
                     _
                 )
                 | Intent::Shortcuts(super::recorder::Menu::ResetAll)
@@ -389,6 +389,8 @@ pub enum Form {
     EditHost(usize),
     /// A saved workspace's name, by ID.
     RenameWorkspace(String),
+    /// The path of a Markdown file on this computer, for the viewer.
+    MarkdownFile,
 }
 
 /// The options a Settings `select_row` lists in its popup, and what choosing one does.
@@ -535,6 +537,8 @@ pub enum PanelKind {
     /// Download a file from the captured pane's machine; see `downloads.rs`.
     Download(super::downloads::Dialog),
     PairDevice(super::pair_device::Dialog),
+    /// A Markdown file from this computer, read-only; see `markdown_view.rs`.
+    Markdown(super::markdown_view::Viewer),
     Prompt(super::prompts::PromptKey),
     Directory(super::directory::Browser),
     /// The Downloads popover: this launch's transfers.

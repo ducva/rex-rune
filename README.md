@@ -72,6 +72,11 @@ client, launcher and icons, never the `rex` server.
 - **Downloads.** **Download file…** saves from the terminal's machine (API 13+),
   with progress and partial cleanup, and never overwrites, opens or runs the
   file.
+- **Markdown viewer.** **Open Markdown file…** in Commands shows a Markdown file
+  from this computer (up to 1 MiB of UTF-8) read-only, with headings, lists, task
+  lists, quotes, code blocks, tables and links. Nothing is sent to a host; raw
+  HTML is shown as text, images as their alt text, and only `http`, `https` and
+  `mailto` links can be opened, from the list at the end of the document.
 - **Listening ports.** **Show listening ports…** in Commands lists TCP listeners
   in this session (API 15+); the pane menu puts that pane first. Enter copies the
   bind address. Ctrl+Enter (Cmd+Enter on macOS) opens supported ports on Unix-socket
