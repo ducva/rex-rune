@@ -126,6 +126,7 @@ const IDS: &[&str] = &[
     "app.check_updates",
     "app.about",
     "app.help",
+    "app.open_markdown",
     "app.report_issue",
     "app.copy_version",
     "app.copy_debug",
