@@ -85,7 +85,10 @@ fn modal_layer_with(s: &Workspace, surface: El, under: bool, top: f32, scrim_dis
 }
 
 pub(super) fn title(t: &str) -> El {
-    text(t.to_owned()).font(strong(17.)).color(rgb(ink()))
+    text(t.to_owned())
+        .font(strong(17.))
+        .color(rgb(ink()))
+        .wrap()
 }
 
 fn form(s: &Workspace, form: &Form) -> El {

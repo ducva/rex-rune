@@ -41,10 +41,29 @@ def fake_service(work):
         @dbus.service.method(interface, in_signature="", out_signature="ssss")
         def GetServerInformation(self):
             record(method="GetServerInformation", pid=os.getpid())
+            if (work / "no-server-information").exists():
+                raise dbus.exceptions.DBusException("No server information method",
+                                                     name="org.freedesktop.DBus.Error.UnknownMethod")
             return ("Private fake", "Rex tests", "1", "1.2")
 
-        @dbus.service.method(interface, in_signature="susssasa{sv}i", out_signature="u")
-        def Notify(self, app, replaces, icon, summary, body, actions, hints, expire):
+        @dbus.service.method(interface, in_signature="", out_signature="as",
+                             async_callbacks=("reply", "error"))
+        def GetCapabilities(self, reply, error):
+            config = work / "capabilities.json"
+            if not config.exists():
+                error(dbus.exceptions.DBusException("No capabilities method",
+                                                     name="org.freedesktop.DBus.Error.UnknownMethod"))
+                return
+            capabilities = json.loads(config.read_text())
+            if capabilities is None:
+                # Leave this method unanswered without blocking Notify.
+                record(method="GetCapabilitiesWithheld", pid=os.getpid())
+            else:
+                reply(capabilities)
+
+        @dbus.service.method(interface, in_signature="susssasa{sv}i", out_signature="u",
+                             sender_keyword="sender")
+        def Notify(self, app, replaces, icon, summary, body, actions, hints, expire, sender):
             if self.reject:
                 self.reject = False
                 record(method="NotifyFailed", summary=str(summary))
@@ -52,8 +71,9 @@ def fake_service(work):
             ident = int(replaces) if replaces in self.live else self.next_id
             self.next_id = max(self.next_id, ident + 1)
             self.live.add(ident)
-            record(method="Notify", id=ident, replaces=int(replaces), summary=str(summary),
-                   urgency=int(hints["urgency"]), actions=list(actions), live=sorted(self.live), pid=os.getpid())
+            record(method="Notify", id=ident, replaces=int(replaces), summary=str(summary), body=str(body),
+                   urgency=int(hints["urgency"]), actions=list(actions), live=sorted(self.live),
+                   pid=os.getpid(), sender=str(sender), expire=int(expire))
             return dbus.UInt32(ident)
 
         @dbus.service.method(interface, in_signature="u", out_signature="")
