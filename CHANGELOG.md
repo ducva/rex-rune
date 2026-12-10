@@ -14,6 +14,8 @@
 
 - **niri rules for Background opacity and blur ([#493](https://github.com/shuv1337/rex-rune/issues/493)).** The configuration guide documents niri 26.04 window rules for a solid colour behind the focused window, blur that stays on when Background blur is off, and wallpaper-only blur (`xray`), and marks niri 26.04 as checked. Thanks to [@JimiSmith](https://github.com/JimiSmith) for the notes and testing.
 
+- **Markdown viewer:** **Open Markdown file…** in Commands asks for a path (absolute or starting with `~/`) and shows that file from this computer in a read-only dialog: headings, paragraphs with bold, italic, strikethrough, inline code and links, numbered, bulleted and task lists, block quotes, code blocks, rules and tables with their column alignment, parsed as CommonMark with GitHub's tables, strikethrough and task lists by [`pulldown-cmark`](https://crates.io/crates/pulldown-cmark). It reads at most 1 MiB of UTF-8 text and draws at most 4000 blocks, saying so when it stops early; a path it cannot read stays on the form with the reason. Nothing in the document runs or loads: raw HTML is shown as text, images as their alt text, and links are listed at the end, where only `http`, `https` and `mailto` ones get an Open button, used only when pressed. Nothing is sent to any host and no terminal is touched. The action is `client.markdown.open`, unbound and local-only.
+
 ### Fixed
 
 - **A host added and a list reordered in one save keep their places.** When a saved list (hosts, pinned tabs or workspaces) gained an item and was reordered before the next save, the new item could be written next to the wrong neighbour. Thanks to [@dousherve](https://github.com/dousherve) for the contribution.
