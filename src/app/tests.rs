@@ -52,6 +52,8 @@ mod independent_tab_tests;
 mod key_mode_tests;
 #[path = "launch_tests.rs"]
 mod launch_tests;
+#[path = "markdown_view_tests.rs"]
+mod markdown_view_tests;
 #[path = "menu_tests.rs"]
 mod menu_tests;
 #[path = "navigation_tests.rs"]

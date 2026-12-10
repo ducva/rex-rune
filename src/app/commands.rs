@@ -1381,6 +1381,13 @@ impl Workspace {
             Command::action("app.about", G, "About Rex Rune", about::ABOUT)
                 .keywords("version build license credits"),
             Command::row("app.help", G, help::command()).keywords("guide docs documentation"),
+            Command::action(
+                "app.open_markdown",
+                G,
+                "Open Markdown file…",
+                super::markdown_view::ACTION,
+            )
+            .keywords("md readme document read"),
             Command::action("app.report_issue", G, "Report an issue", REPORT_ISSUE)
                 .keywords("bug feedback problem"),
             Command::action("app.copy_version", G, "Copy version info", COPY_VERSION)

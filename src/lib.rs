@@ -22,6 +22,7 @@ pub mod layers;
 pub mod layout;
 pub mod legacy;
 pub mod links;
+pub mod markdown;
 pub mod platform;
 pub mod ports;
 pub mod program_resume;
