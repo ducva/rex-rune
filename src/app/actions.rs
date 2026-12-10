@@ -60,6 +60,7 @@ enum Handler {
     ProgramResume,
     PairDevice,
     PairingOpen,
+    OpenMarkdown,
     StopServer,
     SelectSession,
     OpenUrl,
@@ -156,6 +157,7 @@ specs! {
     super::program_resume::ACTION => ProgramResume,
     super::pair_device::ACTION => PairDevice,
     super::server_pairing::ACTION => PairingOpen,
+    super::markdown_view::ACTION => OpenMarkdown,
     super::server_page::STOP => StopServer,
     SELECT_SESSION => SelectSession,
     "session.new" => NewSession,
@@ -356,7 +358,7 @@ impl Spec {
                 "Only the person at this computer can choose a file to download; nothing a host sends can start one.",
             ),
             Palette | Settings | Search | SwitchSession | Activity | PairDevice | PairingOpen
-            | StopServer | PaneActions | Shortcuts | Ports | ProgramResume => {
+            | StopServer | OpenMarkdown | PaneActions | Shortcuts | Ports | ProgramResume => {
                 Remote::Never("Only the person at this computer can open dialogs and popups.")
             }
             ZoomIn | ZoomOut | ZoomReset => Remote::Never(
@@ -424,6 +426,7 @@ impl Spec {
                 | Handler::GoToDirectory
                 | Handler::PairDevice
                 | Handler::PairingOpen
+                | Handler::OpenMarkdown
                 | Handler::StopServer
                 | Handler::CloseSession
                 | Handler::MoveTabPrevious
@@ -545,6 +548,7 @@ impl Spec {
             Handler::ProgramResume => "Show program resume",
             Handler::PairDevice => "Pair device…",
             Handler::PairingOpen => "Pair new device…",
+            Handler::OpenMarkdown => "Open Markdown file…",
             Handler::StopServer => "Stop server…",
             Handler::SelectSession => "Show session",
             Handler::OpenUrl => "Open URL",
@@ -645,6 +649,7 @@ impl Spec {
             | Handler::Toolbar
             | Handler::OpenUrl
             | Handler::Help
+            | Handler::OpenMarkdown
             | Handler::CollapseOtherHosts
             | Handler::ChooseTheme
             | Handler::CopyVersion
@@ -973,6 +978,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         Handler::ProgramResume => s.show_program_resume(None),
         Handler::PairDevice => s.pair_device(),
         Handler::PairingOpen => s.open_server_pairing(),
+        Handler::OpenMarkdown => s.open_markdown_form(),
         Handler::StopServer => s.stop_server(),
         Handler::SelectSession => {
             let visit = s.session_visit(s.active, args);

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Markdown viewer:** **Open Markdown file…** in Commands asks for a path (absolute or starting with `~/`) and shows that file from this computer in a read-only dialog: headings, paragraphs with bold, italic, strikethrough, inline code and links, numbered, bulleted and task lists, block quotes, code blocks, rules and tables with their column alignment, parsed as CommonMark with GitHub's tables, strikethrough and task lists by [`pulldown-cmark`](https://crates.io/crates/pulldown-cmark). It reads at most 1 MiB of UTF-8 text and draws at most 4000 blocks, saying so when it stops early; a path it cannot read stays on the form with the reason. Nothing in the document runs or loads: raw HTML is shown as text, images as their alt text, and links are listed at the end, where only `http`, `https` and `mailto` ones get an Open button, used only when pressed. Nothing is sent to any host and no terminal is touched. The action is `client.markdown.open`, unbound and local-only.
+
 ### Fixed
 
 - **The AppImages start on minimal X11 systems and older distributions ([#427](https://github.com/shuv1337/rex-rune/issues/427)).** On a system without libxkbcommon-x11, such as AppImageHub's Ubuntu test, the 0.22.0 AppImage stopped before opening its window. The AppImages now carry a fallback copy of libxkbcommon, libxkbcommon-x11, libxcb-xkb and libXcursor, and are built on Ubuntu 22.04, so they need glibc 2.35 or newer instead of 2.39 (the aarch64 one refused to start on anything older). They still use the system's own graphics drivers, Wayland or X11 and fontconfig. Every release now starts each AppImage on X11 in a minimal Ubuntu 22.04 container before publishing. The other formats are unchanged.
