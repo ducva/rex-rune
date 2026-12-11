@@ -174,7 +174,7 @@ fn interface(s: &Workspace) -> El {
                     ),
                     setting(
                         "Hide toolbar buttons",
-                        "The same actions stay in Commands and on their shortcuts.",
+                        "Use Commands or keyboard shortcuts.",
                         Switch::new(s.settings.interface.hide_toolbar_buttons)
                             .label("Hide toolbar buttons")
                             .hide_label()

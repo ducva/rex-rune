@@ -802,6 +802,7 @@ fn bar_controls_fit(rt: &Runtime<Workspace>, width: f32, note: &str) {
         "commands",
         "new-tab",
         "settings",
+        "toolbar-divider",
         "minimize-app",
         "maximize-app",
         "close-app",
@@ -899,6 +900,7 @@ fn the_chip_row_keeps_the_controls_and_tab_arrows_at_640() {
 fn the_chip_row_keeps_split_workspace_and_every_window_button_at_640() {
     for (layout, reserve) in WINDOW_LAYOUTS {
         chip_row_at_640(layout, reserve, true, false);
+        chip_row_at_640(layout, reserve, true, true);
         // With no live chip, Split workspace has its place beside every layout's buttons.
         let (mut ws, _rx) = tabbed_workspace("split");
         lay_out(&mut ws, layout);
@@ -908,6 +910,44 @@ fn the_chip_row_keeps_split_workspace_and_every_window_button_at_640() {
         assert!(has(&rt, "workspace-split"), "{layout}");
         bar_controls_fit(&rt, 640., "Split workspace and no chip");
         std::fs::remove_file(&rt.state.settings_path).ok();
+    }
+}
+
+#[test]
+fn hidden_toolbar_buttons_keep_the_workspace_menu_at_640() {
+    for (layout, _) in WINDOW_LAYOUTS {
+        let (mut ws, _rx) = tabbed_workspace("split");
+        lay_out(&mut ws, layout);
+        ws.settings.experimental.multi_server_workspaces = true;
+        ws.settings.interface.hide_toolbar_buttons = true;
+        let mut rt = runtime_at(ws, (640., 480.));
+        settle(&mut rt);
+        bar_controls_fit(&rt, 640., "Split workspace with app buttons hidden");
+        let [x, _, width, _] = rect(&rt, "workspace-split");
+        let split_end = x + width;
+        let at_right = rt.state.window_buttons.right.iter().next().is_some();
+        assert_eq!(has(&rt, "toolbar-divider"), at_right, "{layout}");
+        assert!(!has(&rt, "toolbar-divider-left"), "{layout}");
+        if at_right {
+            assert_eq!(rect(&rt, "toolbar-divider")[0], split_end + 6., "{layout}");
+        }
+        assert_eq!(
+            crate::app::window_controls::widths(&rt.state)[1] as f32,
+            640. - split_end,
+            "{layout}: the right budget matches the space after Split workspace"
+        );
+
+        click(&mut rt, "workspace-split");
+        assert!(
+            has(&rt, "menu-surface"),
+            "{layout}: the workspace menu opens"
+        );
+        assert!(
+            element_text(&rt, "menu-surface")
+                .iter()
+                .any(|text| text == "New workspace from this view"),
+            "{layout}: the menu shows New workspace from this view"
+        );
     }
 }
 

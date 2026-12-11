@@ -18,8 +18,7 @@ fn settle(rt: &mut Runtime<Workspace>) {
     }
 }
 
-fn settings_row(rt: &mut Runtime<Workspace>) {
-    rt.update(|s, tx| s.perform(Intent::Settings, tx));
+fn open_settings_hit(rt: &mut Runtime<Workspace>) {
     rt.update(|s, _| {
         s.settings_nav.search.text = "Hide toolbar buttons".into();
         s.settings_search_changed();
@@ -27,17 +26,16 @@ fn settings_row(rt: &mut Runtime<Workspace>) {
     let hit = &rt.state.settings_nav.hits()[0];
     assert_eq!(hit.label, "Hide toolbar buttons");
     assert_eq!(hit.page, SettingsSection::Interface);
-    rt.update(|s, tx| s.open_settings_hit(0, tx));
     settle(rt);
-    // The real fonts can make Appearance taller and put the switch below the clip.
-    rt.update(|_, tx| tx.scroll_center(SWITCH));
+    click(rt, "settings-hit:0");
     settle(rt);
-    let switch = rt
-        .elements()
+}
+
+fn switch_is_visible(rt: &Runtime<Workspace>) -> bool {
+    rt.elements()
         .into_iter()
         .find(|e| !e.exiting && e.key.as_deref() == Some(SWITCH))
-        .unwrap();
-    assert_eq!(switch.rect, switch.visible, "the whole switch is in view");
+        .is_some_and(|switch| switch.rect == switch.visible)
 }
 
 #[test]
@@ -45,7 +43,19 @@ fn toolbar_button_switch_is_searchable_and_saved_only_when_on() {
     let (ws, host) = tabbed_workspace("single");
     let mut rt = polled_runtime_at(ws, (640., 480.));
     assert!(!rt.state.settings.interface.hide_toolbar_buttons);
-    settings_row(&mut rt);
+    rt.update(|s, tx| s.perform(Intent::Settings, tx));
+    settle(&mut rt);
+    click(&mut rt, "settings-section:interface");
+    settle(&mut rt);
+    rt.update(|_, tx| tx.scroll_to_y("settings-scroll:interface", 10_000.));
+    settle(&mut rt);
+    assert!(!switch_is_visible(&rt), "the switch starts out of view");
+
+    open_settings_hit(&mut rt);
+    assert!(
+        switch_is_visible(&rt),
+        "opening the search hit brings the whole switch into view"
+    );
     for on in [true, false] {
         click(&mut rt, SWITCH);
         settle(&mut rt);
@@ -174,7 +184,10 @@ fn toolbar_buttons_draw(settings: bool) {
         b"$ cargo test\r\n\r\ntest result: ok. 42 passed; 0 failed\r\n\r\n$ ",
     );
     add_tabs(&mut ws, 3);
-    ws.settings.interface.hide_toolbar_buttons = true;
+    ws.settings.interface.hide_toolbar_buttons =
+        std::env::var_os("REX_M323_BUTTONS_SHOWN").is_none();
+    ws.settings.experimental.multi_server_workspaces =
+        std::env::var_os("REX_M323_WORKSPACES").is_some();
     ws.enter_key_mode("resize", false);
     let size = if std::env::var_os("REX_M323_MINIMUM").is_some() {
         (640., 480.)
@@ -184,15 +197,25 @@ fn toolbar_buttons_draw(settings: bool) {
     let mut rt = studio(ws, size, Env::new(true, 1.), true);
     rt.poll = Some(crate::app::poll);
     if settings {
-        settings_row(&mut rt);
+        rt.update(|s, tx| s.perform(Intent::Settings, tx));
+        settle(&mut rt);
+        open_settings_hit(&mut rt);
+        rt.update(|_, tx| tx.scroll_center(SWITCH));
+        settle(&mut rt);
         camera.snap(&mut rt, "hide-toolbar-buttons-settings");
     } else {
         settle(&mut rt);
-        camera.snap(&mut rt, "hide-toolbar-buttons");
+        let name = if rt.state.settings.interface.hide_toolbar_buttons {
+            "hide-toolbar-buttons"
+        } else {
+            "toolbar-buttons"
+        };
+        camera.snap(&mut rt, name);
     }
 }
 
 // Run each capture alone with REX_TEST_SNAP_DIR; the app's real fonts are process-global.
+// REX_M323_WORKSPACES enables the workspace button; REX_M323_BUTTONS_SHOWN shows app buttons.
 #[test]
 #[ignore = "real-font capture"]
 fn hidden_toolbar_buttons_draw() {

@@ -114,7 +114,7 @@ fn identity_give(s: &Workspace) -> f32 {
 /// Split workspace is drawn while multi-server workspaces are on, unless the window buttons
 /// and live chips already take all the bar can give: then it is left to Commands and its
 /// shortcut, as no other button leaves the window for it.
-fn split_fits(s: &Workspace) -> bool {
+pub(super) fn split_fits(s: &Workspace) -> bool {
     s.multi_server_enabled()
         && over(s, true)
             <= identity_give(s)
@@ -157,7 +157,7 @@ fn over(s: &Workspace, split: bool) -> f32 {
     let floors = window_controls::left_width(s)
         + drawn.sum::<f32>()
         + gaps
-        + window_controls::right_width(s);
+        + window_controls::right_width(s, split);
     (floors - s.viewport[0] / s.ui_scale()).max(0.)
 }
 
@@ -897,15 +897,16 @@ pub fn floating_status(s: &Workspace) -> Option<El> {
 
 pub fn toolbar(s: &Workspace) -> El {
     let fill = s.settings.interface.tabs_fill_available_space && has_tab_track(s);
-    let window_buttons = window_controls::right(s);
+    let split = workspace_split(s);
+    let window_buttons = window_controls::right(s, split.is_some());
     let at_right = !window_buttons.is_empty();
     let show_buttons = !s.settings.interface.hide_toolbar_buttons;
-    let (split, end_split) = if show_buttons {
-        (None, workspace_split(s))
-    } else {
-        (workspace_split(s), None)
-    };
     let has_end = show_buttons || at_right;
+    let (split, end_split) = if has_end {
+        (None, split)
+    } else {
+        (split, None)
+    };
     row()
         .key("toolbar")
         .w_full()
