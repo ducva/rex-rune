@@ -68,6 +68,8 @@ mod notification_tests;
 mod pane_ergonomics_tests;
 #[path = "pane_focus_tests.rs"]
 mod pane_focus_tests;
+#[path = "pane_header_directory_tests.rs"]
+mod pane_header_directory_tests;
 #[path = "pane_header_icon_tests.rs"]
 mod pane_header_icon_tests;
 #[path = "pane_header_tests.rs"]

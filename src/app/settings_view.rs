@@ -16,7 +16,7 @@ use super::{
 };
 use rex_rune::settings::{
     NoticePosition, NotificationsConfig, PaneDensity, PaneHeader,
-    interface::{CloseConfirm, InterfaceConfig, ToolbarBehavior},
+    interface::{CloseConfirm, InterfaceConfig, PaneHeaderDirectory, ToolbarBehavior},
     workspaces::MAX_WORKSPACES,
 };
 use rune::{El, KeyEvent, PointerButton, ScrollPos, ScrollSpec, Tx, col, el, row, text};
@@ -224,6 +224,26 @@ fn interface(s: &Workspace) -> El {
                             s.settings.pane_header = PANE_HEADERS[i.min(PANE_HEADERS.len() - 1)];
                             // A header that was brought out by hand goes back with the old choice.
                             s.header_reveal = Default::default();
+                            s.save();
+                            tx.instant();
+                        },
+                    ),
+                    select_row(
+                        "pane-header-directory",
+                        "Directory in pane headers",
+                        "The working directory of each pane's program, after its name.",
+                        &["Off", "Full path", "From home (~)"],
+                        match s.settings.interface.pane_header_directory {
+                            PaneHeaderDirectory::Off => 0,
+                            PaneHeaderDirectory::Full => 1,
+                            PaneHeaderDirectory::Home => 2,
+                        },
+                        |s, i, tx| {
+                            s.settings.interface.pane_header_directory = [
+                                PaneHeaderDirectory::Off,
+                                PaneHeaderDirectory::Full,
+                                PaneHeaderDirectory::Home,
+                            ][i.min(2)];
                             s.save();
                             tx.instant();
                         },
