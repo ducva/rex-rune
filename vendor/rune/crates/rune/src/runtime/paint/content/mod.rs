@@ -29,6 +29,10 @@ pub(in crate::runtime) struct LeafBox {
     pub direct_turn: Option<(f32, [f32; 2])>,
     /// Inherited rigid translation in device px (scrolls, sticky shifts, growth rows, containment).
     pub rigid: [f32; 2],
+    /// Effective rigid shift (device px): `rigid + rigid_corr` while gliding, `round(rigid)` at rest.
+    pub rigid_shift: [f32; 2],
+    /// True while an enclosing scroll viewport or growth stack is actively rigid-gliding.
+    pub rigid_gliding: bool,
     /// Whether pixel snapping is active for this node.
     pub snaps: bool,
     pub radii: [f32; 4],
@@ -65,6 +69,9 @@ pub(in crate::runtime) struct LeafBox {
     pub rot_in_layer: bool,
     /// Eligible to record a `LoopKind::Rotation` leaf slot for `Runtime::loop_step`.
     pub rot_eligible: bool,
+    /// True during live window painting when the node is visible (`false` in `paint_at_scale` and
+    /// `drag_preview` so off-window passes never mutate live `CyclePaint` slots).
+    pub loop_vis: bool,
     pub caret: Option<[f32; 4]>,
     /// The rows of the screen, in pixels, where what it draws can show: its clip's, cut to the
     /// window's unless it draws into a layer turned or cached first. A long text draws its
@@ -79,10 +86,10 @@ pub(in crate::runtime) struct LeafBox {
 /// matching `pixel_snap::snap` so scrolled shapes and icons move by the same whole-pixel shift
 /// as their boxes. Quantising `v - c` onto the 1/64 px grid keeps half-pixel edges stable
 /// against floating-point drift at non-power-of-two scales.
-pub(super) fn on_grid(v: f32, c: f32) -> f32 {
+pub(super) fn on_grid(v: f32, c: f32, shift: f32) -> f32 {
     let round = |x: f32| (x + 0.5).floor();
     let grid = |x: f32| (x * 64.0).round() / 64.0;
-    round(grid(v - c)) + round(c)
+    round(grid(v - c)) + shift
 }
 
 pub(super) fn text_tint(n: &Node, c: Color, group: f32, press_to: Option<Color>, pressed: f32) -> Color {

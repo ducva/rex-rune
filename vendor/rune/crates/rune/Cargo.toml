@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "metal-backend", "pdf-preview", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "jspi", "macos-media", "media", "metal-backend", "pdf-preview", "png", "svg", "wayland-csd-frame", "wayland-csd-title", "web-video", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -70,20 +70,27 @@ windows-system-material = [
     "windows/Win32_System_WinRT_Composition",
     "windows/Win32_System_WinRT_Graphics_Direct2D",
 ]
+# Video and audio playback (`Player`, `AudioOutput`, `AudioClip`, `Recorder`), media probing and
+# thumbnails (`probe_media`, `Thumbnails`), and zero-copy native surfaces (`NativeSurface`,
+# `El::native_surface`, `El::video`, `Frame::surface_texture`) via `rune-media`. On by default;
+# disable with `default-features = false` when an app never shows a `NativeSurface` or plays/records
+# media so `rune-media` and its native surface/video pipeline are not linked. `SurfaceFit`,
+# `SurfacePlace`, and `ColorInfo` stay available via `rune-image`.
+media = ["dep:rune-media", "rune-render/media"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
 # windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
-audio-decode = ["rune-media/audio-decode"]
+audio-decode = ["media", "rune-media?/audio-decode"]
 # macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off
 # (for example with `default-features = false`), AVFoundation and CoreMedia are not linked,
 # saving dirty `__DATA` footprint on apps that do not play or record media. No effect elsewhere.
-macos-media = ["rune-media/macos-media"]
+macos-media = ["media", "rune-media?/macos-media"]
 # Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
 # can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off by
 # default so minimal builds avoid compiling symphonia and opuscule; those clips fail at once with
 # a clear message until enabled.
-ogg-audio = ["macos-media", "rune-media/ogg-audio"]
+ogg-audio = ["macos-media", "rune-media?/ogg-audio"]
 # Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `brotli-decompressor` in
 # `AppSpec::fonts`, `FontConfig`, and `rune::text::{add_font, decode_woff2}`. Off by default on
 # native targets so minimal windows omit `brotli-decompressor` (and its 122 KB static dictionary);
@@ -93,7 +100,7 @@ woff2 = ["rune-text/woff2"]
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
 # backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
-web-video = ["rune-media/web-video"]
+web-video = ["media", "rune-media?/web-video"]
 # Web (`wasm32`): decode PNG, APNG and ICNS bytes and convert embedded ICC profiles in Rust
 # (`image/png`, `png`, `moxcms`). Off (for example with `default-features = false`), `wasm32`
 # decodes PNG and ICNS through the browser's `createImageBitmap` (with native ICC conversion),
@@ -163,7 +170,7 @@ x11 = ["winit/x11", "dep:x11rb", "rune-transfer/x11"]
 # iOS apps keep wgpu unless they choose `GpuBackend::Metal`. It plugs in through wgpu's `custom`
 # backend, which Rune turns on for Apple targets alone. No effect on other platforms: its crates
 # are Apple-only dependencies.
-metal-backend = ["rune-gpu/metal-backend", "rune-media/metal-backend", "rune-render/metal-backend"]
+metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend", "rune-render/metal-backend"]
 # Every window and overlay exposes its elements to the OS accessibility API through AccessKit:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
@@ -186,24 +193,24 @@ text-compare = []
 [dependencies]
 # The accessibility tree's types; the platform adapters below come with `accessibility`.
 accesskit = "0.25.2"
-procwatch = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490" }
+procwatch = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5" }
 subsecond = { version = "=0.7.10", optional = true }
 dioxus-devtools = { version = "=0.7.10", optional = true }
-rune-core = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490", default-features = false }
-rune-edit = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490" }
-rune-gpu = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490", default-features = false }
-rune-image = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490", default-features = false }
-rune-media = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490", default-features = false }
-rune-motion = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490" }
-rune-paint = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490" }
-rune-present = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490" }
-rune-preview = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490" }
-rune-render = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490", default-features = false }
-rune-spell = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490", default-features = false }
-rune-staging = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490" }
-rune-taffy = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490" }
-rune-text = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490", default-features = false }
-rune-transfer = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490", default-features = false }
+rune-core = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", default-features = false }
+rune-edit = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5" }
+rune-gpu = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", default-features = false }
+rune-image = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", default-features = false }
+rune-media = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", default-features = false, optional = true }
+rune-motion = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5" }
+rune-paint = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5" }
+rune-present = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5" }
+rune-preview = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5" }
+rune-render = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", default-features = false }
+rune-spell = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", default-features = false }
+rune-staging = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5" }
+rune-taffy = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5" }
+rune-text = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", default-features = false }
+rune-transfer = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", default-features = false }
 # Allow backend patch fixes; headless pixel equivalence guards the precompiled Metal path.
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 # Wayland client-side decorations are gated behind the default `wayland-csd-frame` and
@@ -266,7 +273,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # for a merged cell. Renamed to `rune-accesskit-macos` and depended on by path, as
 # `vendor/tiny-skia-path` is, not patched, so an app that builds Rune patches nothing of
 # AccessKit. Re-made by `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped.
-accesskit_macos = { package = "rune-accesskit-macos", git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490", optional = true }
+accesskit_macos = { package = "rune-accesskit-macos", git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", optional = true }
 rfd = { version = "0.17", optional = true, default-features = false }
 # Names for the interaction watchdog's stack samples (`tooling::interaction::stack`).
 rustc-demangle = "0.1"
@@ -284,7 +291,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-x11rb = { version = "0.13", optional = true, features = ["shape", "xfixes", "xinput", "randr", "dri3", "allow-unsafe-code", "dl-libxcb"] }
+x11rb = { version = "0.13", optional = true, features = ["shape", "xfixes", "xinput", "randr", "dri3", "shm", "allow-unsafe-code", "dl-libxcb"] }
 xkbcommon-dl = "0.4.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -311,7 +318,7 @@ wgpu = { version = "~30.0.1", default-features = false, features = ["dx12"] }
 # and depended on by path, as `vendor/tiny-skia-path` is, not patched, so an app that builds Rune
 # patches nothing of AccessKit. Re-made by `scripts/vendor-accesskit-windows.sh <version>` when
 # AccessKit is bumped.
-accesskit_windows = { package = "rune-accesskit-windows", git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490", optional = true }
+accesskit_windows = { package = "rune-accesskit-windows", git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", optional = true }
 # `AppHandle::register_url_scheme` writes the per-user `Software\Classes\<scheme>` entry.
 windows-registry = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory"] }
@@ -328,7 +335,8 @@ wgpu = { version = "~30.0.1", default-features = false, features = ["gles"] }
 winit = { version = "0.30.13", default-features = false, features = ["android-native-activity"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# AT-SPI over D-Bus on its own async-io thread, started only when the desktop's accessibility bus is on.
+# AT-SPI over D-Bus on its own async-io thread and session-bus connection, started when the
+# window's adapter is made: after its first frame, so launch does not carry either.
 # accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and
 # column reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged
 # cell; the published adapter registers none. Renamed to `rune-accesskit-unix` and depended on by
@@ -337,7 +345,7 @@ winit = { version = "0.30.13", default-features = false, features = ["android-na
 # (`rune-accesskit-atspi-common`, renamed the same way), whose patch lists the TableCell interface
 # this one serves (without it, Linux readers are told of an interface nobody answers).
 # Re-made by `scripts/vendor-accesskit-unix.sh <version>` when AccessKit is bumped.
-accesskit_unix = { package = "rune-accesskit-unix", git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490", optional = true }
+accesskit_unix = { package = "rune-accesskit-unix", git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", optional = true }
 async-channel = { version = "2", optional = true }
 async-executor = { version = "1", optional = true }
 async-io = { version = "2", optional = true }
@@ -359,7 +367,7 @@ half = "2"
 log = "0.4"
 # WGSL validation in mask/motion-blur/transform unit tests.
 naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
-rune-render = { git = "https://github.com/anomalyco/rune.git", rev = "2b7af1de6c9804efe8a00f9c867bb2e43aa84490", default-features = false, features = ["test-hooks"] }
+rune-render = { git = "https://github.com/anomalyco/rune.git", rev = "9eb34a72b9e9b841d81deb2b2325ed2500dd73d5", default-features = false, features = ["test-hooks"] }
 # Experimental skrifa/zeno oracle in `examples/text_quality.rs`.
 skrifa = "0.44"
 zeno = "0.3.3"
@@ -402,11 +410,15 @@ required-features = ["frame-profile"]
 
 [[example]]
 name = "scroll_commits"
-required-features = ["frame-profile"]
+required-features = ["frame-profile", "media"]
 
 [[example]]
 name = "streaming_commit_bench"
 required-features = ["frame-profile"]
+
+[[example]]
+name = "regen_dxbc"
+required-features = ["media"]
 
 [[test]]
 name = "integration"

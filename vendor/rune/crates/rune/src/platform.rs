@@ -40,6 +40,9 @@ pub(crate) mod linux_color_scheme;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/background.rs"]
+pub(crate) mod macos_background;
+#[cfg(all(test, not(target_os = "macos")))]
 #[path = "platform/macos/display_link_recovery.rs"]
 pub(crate) mod macos_display_link_recovery;
 #[cfg(all(test, not(target_os = "macos")))]
@@ -96,6 +99,9 @@ pub(crate) mod win32_layered;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/maximize_no_activate_tests.rs"]
 mod win32_maximize_no_activate_tests;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/paint_wake.rs"]
+pub(crate) mod win32_paint_wake;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/popup"]
 pub(crate) mod win32_popup {

@@ -141,7 +141,9 @@ mod element_shader_suite {
     use crate::render::*;
     use rune_render::element_shader::abi::{UniformBlock, build_base, build_pipeline};
     use rune_render::element_shader::*;
+    mod prewarm_pending_tests;
     mod tests;
+    mod textures_tests;
     #[cfg(not(target_arch = "wasm32"))]
     mod worker_tests;
 }
@@ -169,6 +171,8 @@ mod layers_suite {
     mod continuous_corner_tests;
     #[path = "layer_filter_tests.rs"]
     mod filter_tests;
+    #[path = "layers/drop_shadow_tests.rs"]
+    mod drop_shadow_tests;
     #[path = "layers/mask_tests.rs"]
     mod mask_tests;
     #[path = "layers/motion_blur_tests.rs"]

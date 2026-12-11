@@ -20,7 +20,7 @@ use crate::window::handle::native_window_number;
 use crate::window::state::{FirstFrame, apply_create_plan, create_visible};
 #[cfg(target_os = "macos")]
 use crate::window::surface::LaunchDrawables;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use crate::window::surface::native;
 #[cfg(target_os = "windows")]
 use crate::window::surface::win;
@@ -41,7 +41,15 @@ mod a11y;
 mod first_frame;
 mod gpu;
 mod plan;
+mod recovery;
 mod surface;
+
+#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+#[path = "a11y_tests.rs"]
+mod a11y_tests;
+
+#[cfg(test)]
+mod reattach_tests;
 
 #[cfg(test)]
 pub(in crate::window) use gpu::{DcompHandoverPlan, dcomp_handover_plan};
@@ -50,8 +58,15 @@ pub(in crate::window) use plan::{macos_defers_initial_show, x11_defers_initial_s
 #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use surface::alpha_mode;
+#[cfg(target_os = "windows")]
+pub(in crate::window) use recovery::{HandoverStatus, handle_rebind_commit_failure};
+pub(in crate::window) use recovery::{
+    RecoveryGate, TerminalSurfaceRetry, charge_terminal_surface_retry, recovery_gate,
+};
 #[allow(unused_imports)] // named in `Host::reattach` and handover paths
-pub(in crate::window) use surface::{ReattachError, evict_stale_gpu_pool, install_gpu};
+pub(in crate::window) use surface::{
+    ReattachError, apply_reattach_failure_render_tier, evict_stale_gpu_pool, install_gpu,
+};
 pub(in crate::window::host) use surface::set_window_alpha;
 
 impl Host {
@@ -154,13 +169,17 @@ impl Host {
         // First, before anything observes the view (macOS) or an assistive client asks. On Windows,
         // with no screen reader running, UI Automation's adapter (about 7,500 µs) waits for the
         // loop's first idle turn after the first frame: it subclasses the window, which works at
-        // any time (`a11y_after_frame`).
+        // any time (`a11y_after_frame`). Linux waits just as long for AT-SPI's adapter: making it
+        // spawns its D-Bus thread and connects to the session bus, and both belong after Frame 1.
         #[cfg(target_os = "windows")]
         let a11y_start = if crate::platform::win32::screen_reader() { native::A11yStart::Made } else { native::A11yStart::AfterFirstFrame };
-        #[cfg(target_os = "windows")]
+        #[cfg(target_os = "linux")]
+        let a11y_start = native::A11yStart::AfterFirstFrame;
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg_attr(target_os = "linux", allow(unused_mut))]
         let mut a11y = if a11y_start == native::A11yStart::Made { self.a11y_adapter(&window) } else { None };
-        #[cfg(not(target_os = "windows"))]
-        #[allow(unused_mut)] // Linux hands it to `open_on_cpu` by value instead of `create_gpu`.
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[allow(unused_mut)] // macOS reassigns it after a rejected `open_on_cpu`; other Unix borrows it.
         let mut a11y = self.a11y_adapter(&window);
         #[cfg(target_os = "macos")]
         crate::native_menu::adopt_standard_view();
@@ -223,7 +242,15 @@ impl Host {
         let mut drop_target = crate::platform::macos::drop::install(&window);
         if self.options.click_through {
             if let Err(error) = window.set_cursor_hittest(false) {
-                eprintln!("click-through unavailable for {}: {error}", self.native_handle.key());
+                let key = self.native_handle.key();
+                eprintln!("click-through unavailable for {key}: {error}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                    Some(key),
+                    format!("click-through unavailable: {error}"),
+                );
             }
             #[cfg(target_os = "windows")]
             crate::platform::win32::apply_window_styles(&window, &self.windows_window);
@@ -369,7 +396,15 @@ impl Host {
         let (config, (), renderer) = configured;
         let actual_transparent = self.options.transparent && config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
         if self.options.transparent && !actual_transparent {
-            eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
+            let key = self.native_handle.key();
+            eprintln!("transparency unavailable for {key}; using an opaque window");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+                Some(key),
+                "transparency unavailable; using an opaque window",
+            );
         }
         self.app.rt_mut().set_transparent(actual_transparent);
         let effective_srgb_blend = effective_srgb_blend_for_config(&config, srgb_blend);
@@ -469,6 +504,7 @@ impl Host {
             present_log: hook_log,
             shadow,
             aspect_ratio: crate::platform::macos::AspectRatio::new(&window, self.aspect_ratio),
+            background_color: Default::default(),
             panel,
             materials,
             native_views,
@@ -499,7 +535,9 @@ impl Host {
                 None => handover::SurfaceMode::Gpu,
             };
             let last_maximized = window.is_maximized();
+            #[cfg(feature = "media")]
             let mut video_layers = crate::window::win32::video_layer::VideoLayers::default();
+            #[cfg(feature = "media")]
             video_layers.hold_premultiplied(handover::hold_premultiplied(
                 self.options.transparent,
                 gpu.adapter.get_info().vendor,
@@ -517,7 +555,18 @@ impl Host {
                     handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
                 }))
             };
-            Native { cloak, frame, slot, mode, a11y_start, last_maximized, video_layers, native_views, ..Default::default() }
+            Native {
+                cloak,
+                frame,
+                slot,
+                mode,
+                a11y_start,
+                last_maximized,
+                #[cfg(feature = "media")]
+                video_layers,
+                native_views,
+                ..Default::default()
+            }
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let native = Native {
@@ -537,10 +586,13 @@ impl Host {
             })),
             float_on_open: float_on_open::State::new(self.float_on_open),
             own_frame,
+            #[cfg(target_os = "linux")]
+            a11y_start,
             ..Default::default()
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let native = Native::default();
+        let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
         let initial_mode = if self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu) {
             crate::gpu::fallback::GpuMode::Software
         } else {
@@ -569,12 +621,16 @@ impl Host {
             #[cfg(target_os = "windows")]
             covered_draw: CoveredDraw::Current,
             redraw: std::cell::Cell::new(Redraw::Idle),
+            display_hz: std::cell::Cell::default(),
         });
         if launcher { self.win.as_mut().unwrap().first_frame.prepare(crate::time::now()); }
         self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+        self.app.rt_mut().set_render_tier(gpu_tier);
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);
+        #[cfg(target_os = "macos")]
+        self.sync_macos_window_background();
         self.sync_subpixel_order();
         self.sync_keep_awake();
         self.sync_window_opacity_on_create();

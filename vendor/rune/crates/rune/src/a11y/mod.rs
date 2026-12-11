@@ -259,9 +259,17 @@ impl Announcement {
     }
 }
 
+/// An action queued by an adapter handler: a standard AccessKit [`ActionRequest`] or a per-axis
+/// scroll-offset update (`None` leaves that axis untouched at its live runtime offset).
+enum InboxAction {
+    Request(ActionRequest),
+    #[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), test)), allow(dead_code))]
+    SetScrollOffset { target_tree: accesskit::TreeId, target_node: accesskit::NodeId, x: Option<f64>, y: Option<f64> },
+}
+
 /// An action request queued by an adapter handler paired with its runtime staleness fence.
 struct QueuedAction {
-    request: ActionRequest,
+    action: InboxAction,
     fence: SemanticActionFence,
 }
 
@@ -302,7 +310,13 @@ impl Inbox {
 
     fn push_action(&mut self, request: ActionRequest) {
         let fence = SemanticActionFence::Generation(self.published_revision);
-        self.actions.push(QueuedAction { request, fence });
+        self.actions.push(QueuedAction { action: InboxAction::Request(request), fence });
+    }
+
+    #[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), test)), allow(dead_code))]
+    fn push_partial_scroll_offset(&mut self, target_tree: accesskit::TreeId, target_node: accesskit::NodeId, x: Option<f64>, y: Option<f64>) {
+        let fence = SemanticActionFence::Generation(self.published_revision);
+        self.actions.push(QueuedAction { action: InboxAction::SetScrollOffset { target_tree, target_node, x, y }, fence });
     }
 
     fn take_pending(&mut self) -> PendingInbox {
@@ -334,7 +348,17 @@ pub(crate) struct Shared {
 
 impl Shared {
     fn push(&self, f: impl FnOnce(&mut Inbox)) {
-        if let Ok(mut inbox) = self.inbox.lock() { f(&mut inbox); }
+        self.enqueue(f);
+        self.wake();
+    }
+
+    fn enqueue(&self, f: impl FnOnce(&mut Inbox)) {
+        if let Ok(mut inbox) = self.inbox.lock() {
+            f(&mut inbox);
+        }
+    }
+
+    fn wake(&self) {
         (self.wake)();
     }
 }
@@ -401,12 +425,24 @@ impl AccessibilityLink {
         self.shared.push(|i| i.push_action(request));
     }
 
-    /// Queues one AccessKit action request tagged with an explicit [`SemanticRevision`] generation
-    /// (simulates an in-flight adapter action captured at an earlier published revision).
+    /// Queues a batch of AccessKit action requests under one lock with a single host wake.
+    #[cfg(test)]
+    pub(crate) fn queue_actions(&self, requests: impl IntoIterator<Item = ActionRequest>) {
+        self.shared.push(|i| { for req in requests { i.push_action(req); } });
+    }
+
+    /// Queues one per-axis scroll-offset update (`None` leaves that axis untouched) tagged with
+    /// the link's latest published [`SemanticRevision`] generation.
+    #[cfg(test)]
+    pub(crate) fn queue_partial_scroll_offset(&self, target_tree: accesskit::TreeId, target_node: accesskit::NodeId, x: Option<f64>, y: Option<f64>) {
+        self.shared.push(|i| i.push_partial_scroll_offset(target_tree, target_node, x, y));
+    }
+
+    /// Queues one AccessKit action request tagged with an explicit [`SemanticRevision`] generation.
     #[cfg(test)]
     pub(crate) fn queue_action_at_revision(&self, request: ActionRequest, revision: SemanticRevision) {
         self.shared.push(|i| {
-            i.actions.push(QueuedAction { request, fence: SemanticActionFence::Generation(revision) });
+            i.actions.push(QueuedAction { action: InboxAction::Request(request), fence: SemanticActionFence::Generation(revision) });
         });
     }
 
@@ -493,15 +529,24 @@ impl AccessibilityLink {
         queued |= view_was_current && tree::view_changed(host.view());
         for item in &inbox.actions {
             let result = if host.a11y().is_some() {
-                actions::action_fenced(&mut host, &item.request, item.fence)
+                match &item.action {
+                    InboxAction::Request(req) => actions::action_fenced(&mut host, req, item.fence),
+                    InboxAction::SetScrollOffset { target_tree, target_node, x, y } => {
+                        actions::set_scroll_offset_fenced(&mut host, *target_tree, *target_node, *x, *y, item.fence)
+                    }
+                }
             } else {
                 Err(SemanticActionRejection::InactiveTree)
             };
             let ran = result.is_ok();
             if log() {
+                let (ak, target_node) = match &item.action {
+                    InboxAction::Request(req) => (req.action, req.target_node),
+                    InboxAction::SetScrollOffset { target_node, .. } => (accesskit::Action::SetScrollOffset, *target_node),
+                };
                 match result {
-                    Ok(()) => eprintln!("rune: a11y {name:?}: {:?} on {:?} queued", item.request.action, item.request.target_node),
-                    Err(reason) => eprintln!("rune: a11y {name:?}: {:?} on {:?} refused ({reason:?})", item.request.action, item.request.target_node),
+                    Ok(()) => eprintln!("rune: a11y {name:?}: {ak:?} on {target_node:?} queued"),
+                    Err(reason) => eprintln!("rune: a11y {name:?}: {ak:?} on {target_node:?} refused ({reason:?})"),
                 }
             }
             queued |= ran;
@@ -531,10 +576,11 @@ impl AccessibilityLink {
         Some(update)
     }
 
-    /// Paced variant of [`Self::update`] for desktop window turns: during active scroll or drag,
-    /// non-urgent updates wait up to [`throttle::SYNC_INTERVAL`] (80 ms), while urgent changes
-    /// (activation, held announcements, commits, live-text updates, focus/caret moves,
-    /// `Tx::announce`) and settling flush immediately.
+    /// Paced variant of [`Self::update`] for desktop window turns: during active scroll, drag,
+    /// streaming, or back-to-back background poll commits, non-urgent updates wait up to
+    /// [`throttle::SYNC_INTERVAL`] (80 ms), while urgent changes (activation, held announcements,
+    /// user input commits, live-text updates, focus/proxy-focus/caret moves, modal/`a11y_modal`
+    /// toggles, live-region updates, `Tx::announce`) and motion/streaming settling flush at once.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn update_paced(
         &mut self,
@@ -549,12 +595,26 @@ impl AccessibilityLink {
         }
         let motion = rt.a11y_motion_active();
         let streaming = rt.a11y_streaming_active();
-        let urgent = (motion || streaming) && *throttle != throttle::State::Rest && rt.a11y_urgent();
+        let view = rt.semantic_view();
+        let settling_motion = !motion
+            && !streaming
+            && matches!(
+                *throttle,
+                throttle::State::Cooldown { .. } | throttle::State::Holding { .. }
+            );
+        let event = if !motion
+            && !streaming
+            && !settling_motion
+            && tree::is_background_poll_commit(view)
+        {
+            let urgent = tree::poll_commit_urgent(view);
+            throttle::Event::PollCommit { now, urgent }
+        } else {
+            let urgent = *throttle != throttle::State::Rest && rt.a11y_urgent();
+            throttle::Event::Turn { now, motion, streaming, urgent }
+        };
         let mut sync = false;
-        for throttle::Effect::SyncNow in throttle::step(
-            throttle,
-            throttle::Event::Turn { now, motion, streaming, urgent },
-        ) {
+        for throttle::Effect::SyncNow in throttle::step(throttle, event) {
             sync = true;
         }
         if !sync {
@@ -666,26 +726,26 @@ impl Adapter {
         self.inner.notify(tree::Changes { structure: true, moved: false });
     }
 
-    /// Wake deadline for a deferred scroll/drag tree update (or Windows idle UIA deactivation
-    /// probe), so `Host::wake_deadline` flushes even when redraws stop arriving.
+    /// Wake deadline for a deferred scroll/drag/poll tree update (or Windows/macOS idle
+    /// deactivation lease), so `Host::wake_deadline` flushes even when redraws stop arriving.
     pub(crate) fn sync_deadline(&self) -> Option<crate::time::Instant> {
         let throttle = self.throttle.deadline();
-        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
         {
             match (throttle, self.inner.idle_deadline()) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             }
         }
-        #[cfg(not(all(feature = "accessibility", target_os = "windows")))]
+        #[cfg(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos"))))]
         throttle
     }
 
     /// Sends the tree's changes since the last update, pacing non-urgent updates during active
-    /// scroll or drag to [`throttle::SYNC_INTERVAL`].
+    /// scroll, drag, streaming, or back-to-back poll commits to [`throttle::SYNC_INTERVAL`].
     pub(crate) fn sync_core(&mut self, rt: &mut crate::runtime::RuntimeCore) {
         let now = crate::time::now();
-        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
         if self.inner.try_deactivate_idle(now) {
             self.throttle.reset();
             return;
@@ -696,7 +756,7 @@ impl Adapter {
     }
 
     fn sync_immediate(&mut self, rt: &mut crate::runtime::RuntimeCore) {
-        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos")))]
         if self.inner.try_deactivate_idle(crate::time::now()) {
             self.throttle.reset();
             return;

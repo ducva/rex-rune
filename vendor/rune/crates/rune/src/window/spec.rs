@@ -308,6 +308,9 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         prewarm_effects(effects: impl Into<crate::PrewarmEffects>);
+        /// Register custom [`ShaderSpec`](crate::ShaderSpec)s this window compiles ahead of their
+        /// first use, like [`App::prewarm_shaders`].
+        prewarm_shaders(specs: impl IntoIterator<Item = crate::ShaderSpec>);
         on_focus(f: fn(&mut S, bool, &mut crate::Tx));
         on_modifiers(f: fn(&mut S, crate::Mods, &mut crate::Tx));
         /// This window going off screen and back, like `App::on_visibility`.
@@ -541,10 +544,12 @@ impl<S: 'static> WindowSpec<S> {
         /// .unfocused_fps(30.0);
         /// ```
         unfocused_fps(fps: f32);
-        /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables;
-        /// clamped to `1..=2`; steady default `2` across all refresh rates, with explicit
-        /// `.frame_latency(1)` opt-in for auxiliary windows), like [`App::frame_latency`]. Ignored on Windows,
-        /// Linux, and the web.
+        /// Cap the swap chain's frame latency on macOS and desktop Unix/Linux (`1` = 2 drawables /
+        /// swapchain images, `2` = 3; clamped to `1..=2`; steady default `2` across all refresh
+        /// rates, with explicit `.frame_latency(1)` opt-in for auxiliary or rarely-presenting
+        /// surfaces), like [`App::frame_latency`]. On Wayland frame-callback-paced surfaces with
+        /// vsync enabled, `.frame_latency(1)` pairs with `PresentMode::Fifo` instead of `Mailbox`.
+        /// Ignored on Windows, mobile, and the web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at
         /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
@@ -567,6 +572,9 @@ impl<S: 'static> WindowSpec<S> {
         /// Blending transfer space when [`Self::wide_color`] is enabled, like
         /// [`App::wide_color_blend`]. Defaults to [`WideColorBlend::Linear`](crate::WideColorBlend::Linear).
         wide_color_blend(blend: crate::WideColorBlend);
+        /// Drawable storage format when [`Self::wide_color`] is enabled, like
+        /// [`App::wide_color_depth`]. Defaults to [`WideColorDepth::Float16`](crate::WideColorDepth::Float16).
+        wide_color_depth(depth: crate::WideColorDepth);
         /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
         /// `true`), like [`App::vsync`]. Ignored on iOS, Android, and the web.
         ///

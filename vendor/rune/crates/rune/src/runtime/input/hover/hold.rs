@@ -43,9 +43,62 @@ pub(super) enum Hold {
     Free,
     /// The last pass held hover: moving layout carried an element whose hover would change.
     Held,
-    /// The pointer moved, pressed or a hand scrolled while layout moved: hover follows the
-    /// pointer until the motion settles.
-    Released,
+    /// The pointer moved, pressed or a hand glide scrolled while layout moved: hover follows the
+    /// pointer until the motion settles or a hand scroll step re-arms the hold.
+    /// `this_frame` stays true through the frame that released the hold so an already-running
+    /// coast or notch ease paints the moved pointer's hover on that frame before re-arming on
+    /// the next frame while the pointer is still again.
+    Released { this_frame: bool },
+}
+
+impl capture::PointerState {
+    #[inline]
+    pub(in crate::runtime) fn active_tracks_empty(&self) -> bool { self.hover_hold.active_tracks.is_empty() }
+
+    #[inline]
+    pub(in crate::runtime) fn flight_rests_mut(&mut self) -> &mut Vec<(NodeId, [f32; 4])> { &mut self.hover_hold.flight_rests }
+
+    /// Hover may wait on moving layout: the pointer is in the window, holds no press, and
+    /// hasn't moved since the motion started.
+    #[inline]
+    pub(in crate::runtime::input) fn hover_may_hold(&self) -> bool {
+        self.pos.is_some() && !self.press.is_held() && !self.long_press.has_active_drag() && !self.hover_hold.released()
+    }
+
+    /// The pointer moved or pressed, or keys / a hand glide scrolled: hover follows the pointer
+    /// through the layout moving now, until it settles.
+    #[inline]
+    pub(in crate::runtime::input) fn release_hover_hold(&mut self, layout_moving: impl FnOnce() -> bool) {
+        let was_released = self.hover_hold.released();
+        let before = self.hover_hold.hold;
+        let moving = !was_released && layout_moving();
+        self.hover_hold.release(moving);
+        if self.hover_hold.hold != before && !was_released { self.hover_dirty = true; }
+    }
+
+    /// Ends the current frame for `HoverHold` so a release on this frame allows subsequent coast
+    /// or notch-ease frames to re-arm while the pointer stays still.
+    #[inline]
+    pub(in crate::runtime) fn hover_hold_frame_ends(&mut self) {
+        self.hover_hold.finish_frame();
+    }
+
+    /// Removes a pruned node from hover tracking; returns true if its leave must still be queued.
+    pub(in crate::runtime::input) fn prune_hover(&mut self, n: &Node) -> bool {
+        let inside = self.hover_within.iter().position(|p| *p == n.path).map(|at| self.hover_within.remove(at)).is_some();
+        if inside { self.hover_dirty = true; }
+        let shown = self.hover_delays.forget(&n.path);
+        let heard = if n.handlers.hover_delay == [0.0; 2] { inside } else { shown };
+        let Some(f) = n.handlers.on_hover_change.clone().filter(|_| heard) else { return false };
+        self.push_hover_gone(n.path.to_string(), f);
+        true
+    }
+
+    /// Removes a pruned node from link-hover tracking; returns the hovered link if a leave must
+    /// still be queued.
+    pub(in crate::runtime::input) fn prune_link_hover(&mut self, n: &Node) -> Option<capture::HoveredLink> {
+        self.link_hover.take_if(|h| h.node_id == n.id).map(|h| *h)
+    }
 }
 
 impl HoverHold {
@@ -53,21 +106,37 @@ impl HoverHold {
     pub(in crate::runtime) fn held(&self) -> bool { self.hold == Hold::Held }
 
     /// Hover follows the pointer until layout settles.
-    pub(in crate::runtime) fn released(&self) -> bool { self.hold == Hold::Released }
+    pub(in crate::runtime) fn released(&self) -> bool { matches!(self.hold, Hold::Released { .. }) }
+
+    /// Released on an earlier frame, so a coast or notch-ease step while the pointer stays still
+    /// may re-arm the hold.
+    pub(super) fn released_before_frame(&self) -> bool {
+        matches!(self.hold, Hold::Released { this_frame: false })
+    }
 
     /// Notes whether this pass held hover. Released, nothing holds it.
     pub(super) fn set_held(&mut self, held: bool) {
-        if self.hold != Hold::Released { self.hold = if held { Hold::Held } else { Hold::Free }; }
+        if !self.released() { self.hold = if held { Hold::Held } else { Hold::Free }; }
     }
 
     /// The hand moved: with layout `moving`, hover follows the pointer until it settles.
     pub(super) fn release(&mut self, moving: bool) {
-        if self.hold != Hold::Released { self.hold = if moving { Hold::Released } else { Hold::Free }; }
+        match self.hold {
+            Hold::Released { .. } => self.hold = Hold::Released { this_frame: true },
+            _ => self.hold = if moving { Hold::Released { this_frame: true } } else { Hold::Free },
+        }
     }
 
     /// Layout settled: a released hold may hold again.
     pub(super) fn settled(&mut self) {
-        if self.hold == Hold::Released { self.hold = Hold::Free; }
+        if self.released() { self.hold = Hold::Free; }
+    }
+
+    /// Ends the frame that released the hold so a subsequent coast or notch-ease frame can re-arm.
+    pub(super) fn finish_frame(&mut self) {
+        if let Hold::Released { this_frame } = &mut self.hold {
+            *this_frame = false;
+        }
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
@@ -169,6 +238,30 @@ pub(super) fn track_active_id(active: &mut Vec<NodeId>, id: NodeId) {
     if !active.contains(&id) { active.push(id); }
 }
 
+/// Replaces `slot` with `path` while reusing its existing `String` allocation when present.
+#[inline]
+pub(super) fn set_opt_path(slot: &mut Option<String>, path: Option<&str>) {
+    match (slot, path) {
+        (Some(cur), Some(p)) => { cur.clear(); cur.push_str(p); }
+        (slot, p) => *slot = p.map(str::to_owned),
+    }
+}
+
+/// Updates `dst` in place to hold `nodes[i].path` for each `i` in `indices`, reusing `String`
+/// allocations across row-to-row hover transitions.
+#[inline]
+pub(super) fn sync_within_paths(dst: &mut Vec<String>, nodes: &[Node], indices: &[usize]) {
+    for (s, &i) in dst.iter_mut().zip(indices) {
+        s.clear();
+        s.push_str(&nodes[i].path);
+    }
+    if indices.len() < dst.len() {
+        dst.truncate(indices.len());
+    } else {
+        dst.extend(indices[dst.len()..].iter().map(|&i| nodes[i].path.to_string()));
+    }
+}
+
 #[inline]
 pub(super) fn hover_scale_anim(curves: Option<(Anim, Anim)>, active: bool) -> Anim {
     match curves {
@@ -188,6 +281,90 @@ impl RuntimeCore {
             && !self.pointer.press.is_held()
             && !self.pointer.long_press.has_active_drag()
             && !self.edit.selectable.phase.dragging()
+    }
+
+    /// Topmost live, allowed wheel/hover surface at `(x, y)` (skipping `El::hover_passes_below`
+    /// layers and respecting modal occlusion), used to verify a scrolling viewport carries what
+    /// the pointer hovers rather than sitting behind an overlapping foreground layer.
+    fn hover_scroll_chain_start(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() {
+            return None;
+        }
+        self.find_wheel_hit_at(x, y, |id, r| {
+            if !self.hit_contains(id, r, x, y) {
+                return None;
+            }
+            let i = *self.tree.node_index.get(&id)?;
+            (!self.subtree_exiting(i) && self.allowed(i) && !self.tree.nodes[i].focus.hover_below)
+                .then_some(i)
+        })
+    }
+
+    /// Whether viewport `id` carries the topmost hit-tested surface under the pointer (walking
+    /// non-`El::above` ancestors from `hover_scroll_chain_start` so an overlapping foreground
+    /// viewport or overlay occludes a background latched viewport).
+    fn pointer_under_scroll_viewport(&self, id: NodeId) -> bool {
+        if self.pointer.left() {
+            return false;
+        }
+        let Some((x, y)) = self.pointer.pos else {
+            return false;
+        };
+        let Some(&vi) = self.tree.node_index.get(&id) else {
+            return false;
+        };
+        if self.subtree_exiting(vi) || !self.allowed(vi) {
+            return false;
+        }
+        let Some(start) = self.hover_scroll_chain_start(x, y) else {
+            return false;
+        };
+        let mut cur = Some(start);
+        while let Some(k) = cur {
+            if k == vi {
+                return true;
+            }
+            let n = &self.tree.nodes[k];
+            if n.above.is_some() {
+                break;
+            }
+            cur = n.parent();
+        }
+        false
+    }
+
+    /// Records a hand-scroll input step on viewport `id` at `now`: arms its `HAND_HOLD` settle
+    /// timer and, when a prior pointer move had released `HoverHold` while `id` carries the
+    /// topmost hit-tested surface under the pointer, re-arms the hold so rows carried by this and
+    /// later steps wait to enter.
+    pub(in crate::runtime) fn note_hand_scroll_step(&mut self, id: NodeId, now: f64) {
+        self.note_hand_scroll_motion(id, now, false);
+    }
+
+    /// Records a per-frame hand-scroll coast or notch-ease step on viewport `id` at `now`: arms
+    /// its `HAND_HOLD` settle timer and, once the pointer stays still on a frame after the one
+    /// that released `HoverHold`, re-arms the hold when `id` carries the topmost hit-tested
+    /// surface under the pointer.
+    pub(in crate::runtime) fn note_hand_scroll_frame(&mut self, id: NodeId, now: f64) {
+        self.note_hand_scroll_motion(id, now, true);
+    }
+
+    fn note_hand_scroll_motion(&mut self, id: NodeId, now: f64, defer_release_frame: bool) {
+        if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.hand_moved(now);
+        }
+        let can_rearm = if defer_release_frame {
+            self.pointer.hover_hold.released_before_frame()
+        } else {
+            self.pointer.hover_hold.released()
+        };
+        if !can_rearm {
+            return;
+        }
+        if self.pointer_under_scroll_viewport(id) {
+            self.pointer.hover_hold.settled();
+            self.pointer.hover_dirty = true;
+        }
     }
 
     /// Element `i` sits inside a viewport carried by a hand scroll at `self.clock`.
@@ -242,17 +419,51 @@ impl RuntimeCore {
             .max_by_key(|&i| self.tree.nodes[i].path.len())
     }
 
+    /// Whether `start` or any of its ancestors belongs to `hover_group_shared(key)`.
+    pub(super) fn ancestor_has_hover_share(&self, start: usize, key: &Rc<str>) -> bool {
+        focus::ancestor_indices(&self.tree.nodes, Some(start)).any(|k| {
+            self.tree.nodes[k].vis.cold.get().and_then(|c| c.hover_share.as_ref()) == Some(key)
+        })
+    }
+
+    /// Whether node `i` (with `hover_group_shared(key)`) under the pointer may keep `key` active
+    /// while `captured` holds the pointer: `i` holds the capture, `captured` is an ancestor of an
+    /// already-lit `i`, or an active text-selection drag anchored inside `key` is over `i`.
+    #[inline]
+    fn capture_allows_shared_member(
+        &self,
+        i: usize,
+        key: &Rc<str>,
+        captured: Option<&str>,
+        sel_anchor: Option<usize>,
+    ) -> bool {
+        let Some(cap) = captured else { return true };
+        let n = &self.tree.nodes[i];
+        holds(&n.path, cap)
+            || (holds(cap, &n.path) && self.scene.store().target(n.id, P_HOVER).unwrap_or(0.0) > 0.0)
+            || sel_anchor.is_some_and(|a| self.ancestor_has_hover_share(a, key))
+    }
+
     /// Fills `out` with `hover_group_shared` keys under the pointer or holding keyboard focus.
     pub(super) fn fill_shared_hovered(&self, top: Option<usize>, candidates: &[u32], out: &mut Vec<Rc<str>>) {
         out.clear();
         if !self.tree.has_hover_share { return; }
         let captured = self.hover_captured_path();
+        let sel_anchor = captured
+            .filter(|_| self.edit.selectable.phase.dragging())
+            .and_then(|_| self.edit.selectable.phase.selection())
+            .and_then(|s| self.tree.index_of_path(&s.path));
         for &idx in candidates {
             let i = idx as usize;
-            let Some(vc) = self.tree.nodes[i].vis.cold.get() else { continue };
+            let n = &self.tree.nodes[i];
+            let Some(vc) = n.vis.cold.get() else { continue };
             let Some(key) = vc.hover_share.as_ref() else { continue };
-            let ptr = self.pointer_hovers(i, top) && captured.is_none_or(|cap| holds(&self.tree.nodes[i].path, cap));
-            if !self.subtree_exiting(i) && self.allowed(i) && (ptr || (!vc.hover_pointer_only && self.keyboard_within(i))) {
+            let ptr = self.pointer_hovers(i, top)
+                && self.capture_allows_shared_member(i, key, captured, sel_anchor);
+            let kbd = !vc.hover_pointer_only
+                && self.keyboard_within(i)
+                && captured.is_none_or(|cap| holds(&n.path, cap));
+            if !self.subtree_exiting(i) && self.allowed(i) && (ptr || kbd) {
                 out.push(key.clone());
             }
         }
@@ -280,15 +491,16 @@ impl RuntimeCore {
             self.kbd.focus.path() == Some(n.path.as_str())
                 || (n.vis_flags.hover_group() && self.keyboard_within(i))
         );
-        let inside = pointer_inside
-            || (!shared.is_empty() && vc.hover_share.as_ref().is_some_and(|k| shared.contains(k)))
-            || kbd_hit;
+        let shared_on = !shared.is_empty() && vc.hover_share.as_ref().is_some_and(|k| shared.contains(k));
+        let inside = pointer_inside || shared_on || kbd_hit;
         let held = captured == Some(n.path.as_str()) && if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
         let enabled = self.hover_scale_enabled(i);
         let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.nodes[a].path));
         let prev = self.scene.store().target(n.id, P_HOVER_SCALE).unwrap_or(1.0);
         let on = enabled && (inside || held) && !shadowed
-            && (captured.is_none_or(|p| holds(&n.path, p)) || (prev != 1.0 && pointer_inside));
+            && captured.is_none_or(|p| {
+                holds(&n.path, p) || shared_on || (prev != 1.0 && pointer_inside && holds(p, &n.path))
+            });
         let active = on && !self.reduced_motion;
         let target = if active { scale } else { 1.0 };
         let anim = hover_scale_anim(n.hover_motion(&self.tree.tables), active);

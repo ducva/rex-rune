@@ -54,8 +54,11 @@ impl LayerHostCore {
                         true,
                         false,
                         crate::WideColorBlend::Linear,
+                        crate::WideColorDepth::Float16,
+                        false,
                         "embedded native surface has no supported wgpu surface configuration",
                     )
+                    .map_err(String::from)
                 },
             )
         }?;
@@ -68,7 +71,10 @@ impl LayerHostCore {
             srgb_blend,
             false,
             crate::WideColorBlend::Linear,
+            crate::WideColorDepth::Float16,
+            false,
         )
+        .map_err(String::from)
     }
 
     pub(super) unsafe fn attach_native_window(
@@ -80,7 +86,13 @@ impl LayerHostCore {
     ) -> Result<bool, String> {
         // Drop any previous swapchain before creating a new surface.
         self.detach_surface();
-        let (srgb_blend, wide_color, wide_color_blend) = (rt.srgb_blend(), self.wide_color, self.wide_color_blend);
+        let (srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent) = (
+            rt.srgb_blend(),
+            self.wide_color,
+            self.wide_color_blend,
+            rt.wide_color_depth(),
+            self.transparent,
+        );
         // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*` outliving this surface until detached.
         let acquired = unsafe {
             crate::platform::android::prewarm::reattach_gpu_and_surface_configured(
@@ -97,8 +109,11 @@ impl LayerHostCore {
                         srgb_blend,
                         wide_color,
                         wide_color_blend,
+                        wide_color_depth,
+                        transparent,
                         "Android ANativeWindow has no supported wgpu surface configuration",
                     )
+                    .map_err(String::from)
                 },
             )
         }?;
@@ -123,6 +138,7 @@ impl LayerHostCore {
             }
             crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         }
+        self.wide_color_depth = wide_color_depth;
         self.surface = Some(AttachedSurface { surface: acquired.surface, config });
         self.damage.reset();
         self.surface_health.step(EmbedSurfaceEvent::Resized);

@@ -151,7 +151,7 @@ impl MotionState {
                         .entry(n.id)
                         .and_modify(|l| {
                             l.retime_with_times(spec, times, t);
-                            l.enabled(true, t);
+                            l.set_enabled(true, t, land_loops);
                         })
                         .or_insert_with(|| match times {
                             Some(count) => rune_motion::LoopTrack::with_times(spec, count, start),
@@ -161,7 +161,7 @@ impl MotionState {
                         track.finish();
                     }
                 } else if let Some(l) = self.loops.get_mut(&n.id) {
-                    l.enabled(false, t);
+                    l.set_enabled(false, t, land_loops);
                 }
             }
         }
@@ -268,7 +268,8 @@ impl RuntimeCore {
                 acc = acc.max((at.x.abs() + at.y.abs() + at.spread.max(0.0) + at.blur * blur_mul) * scale);
             }
         }
-        for &(_, sh) in retreating {
+        for rs in retreating {
+            let sh = rs.shadow;
             if include_inset || !sh.inset {
                 acc = acc.max((sh.x.abs() + sh.y.abs() + sh.spread.max(0.0) + sh.blur * blur_mul) * scale);
             }

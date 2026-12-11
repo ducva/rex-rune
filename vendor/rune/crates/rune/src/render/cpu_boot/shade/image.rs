@@ -1,11 +1,14 @@
 //! `KIND_IMAGE` texel decoding, wrapping, and nearest/bilinear sampling matching `shader.wgsl`.
 
+#[cfg(test)]
 use super::{clamp01, mix4, scale4, sd_rounded};
+#[cfg(test)]
 use crate::render::Instance;
 use crate::render::instance::shader_consts;
 
 /// One `Rgba8UnormSrgb` texel premultiplied in sRGB encoding (`shader.wgsl` `g.flags.x > 0.5`).
 /// Straight alpha unless `premultiplied`; `display_p3` converts linear P3 to clamped sRGB first.
+#[cfg(test)]
 fn image_texel(
     page: &super::super::Image<'_>,
     t: [i32; 2],
@@ -25,11 +28,29 @@ fn image_texel(
     let Some(c) = page.data.get(at..at + 4) else {
         return [0.0; 4];
     };
+    decode_texel_bytes(
+        [c[0], c[1], c[2], c[3]],
+        premultiplied,
+        display_p3,
+        srgb_tables(),
+    )
+}
+
+/// Decodes one `Rgba8UnormSrgb` texel using pre-fetched sRGB tables. Straight-alpha sRGB uses
+/// exact `byte / 255.0` (matching `shader.wgsl`'s `images_plain` view); premultiplied and Display
+/// P3 keep the hardware `Rgba8UnormSrgb` decode + `srgb_encode` path.
+#[inline]
+pub(super) fn decode_texel_bytes(
+    c: [u8; 4],
+    premultiplied: bool,
+    display_p3: bool,
+    tables: &([f32; 256], [f32; 256]),
+) -> [f32; 4] {
     let a = c[3] as f32 / 255.0;
     if a <= 0.0 {
         return [0.0; 4];
     }
-    let (decoded, round_trip) = srgb_tables();
+    let (decoded, round_trip) = tables;
     if display_p3 {
         let lin = if premultiplied && c[3] != 255 {
             [
@@ -50,9 +71,9 @@ fn image_texel(
     }
     if !premultiplied {
         return [
-            round_trip[c[0] as usize] * a,
-            round_trip[c[1] as usize] * a,
-            round_trip[c[2] as usize] * a,
+            (c[0] as f32 / 255.0) * a,
+            (c[1] as f32 / 255.0) * a,
+            (c[2] as f32 / 255.0) * a,
             a,
         ];
     }
@@ -69,7 +90,7 @@ fn image_texel(
 }
 
 /// Each byte's sRGB decode (what an `Rgba8UnormSrgb` texel reads as) and its encode back.
-fn srgb_tables() -> &'static ([f32; 256], [f32; 256]) {
+pub(super) fn srgb_tables() -> &'static ([f32; 256], [f32; 256]) {
     static TABLES: std::sync::OnceLock<([f32; 256], [f32; 256])> = std::sync::OnceLock::new();
     TABLES.get_or_init(|| {
         let decoded: [f32; 256] =
@@ -79,7 +100,7 @@ fn srgb_tables() -> &'static ([f32; 256], [f32; 256]) {
 }
 
 /// Wraps integer texel index `k` into `[0, n)` (`n >= 1`), mirroring `shader.wgsl` `wrap_texel`.
-fn wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
+pub(super) fn wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
     if mode == shader_consts::IMAGE_WRAP_REPEAT {
         let mut m = k % n;
         if m < 0 {
@@ -101,6 +122,7 @@ fn wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
     k.clamp(0, n - 1)
 }
 
+#[cfg(test)]
 #[inline]
 fn sample_bilinear(
     page: &super::super::Image<'_>,
@@ -124,6 +146,7 @@ fn sample_bilinear(
 }
 
 /// `KIND_IMAGE` at `p`: bilinear/nearest, optional alpha tint, clamped or wrapped against `i.border`.
+#[cfg(test)]
 pub(in crate::render::cpu_boot) fn image(
     i: &Instance,
     page: &super::super::Image<'_>,

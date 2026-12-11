@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::Scene;
 use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, cut, interior};
+use super::image_stamps::ImageStamps;
 use super::shade::{Clip, has_sides, is_slanted};
 use crate::render::instance::shader_consts;
 use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
@@ -22,14 +23,293 @@ use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
 pub(super) struct Prev {
     pub instances: Vec<Instance>,
     pub bins: Bins,
+    /// Sorted `(instance_index, texel_hash)` pairs for `Kind::Image` instances in `instances`,
+    /// hashed from the atlas texels sampled on that frame.
+    pub image_hashes: Vec<(u32, u64)>,
+}
+
+impl Prev {
+    /// Collects sorted `(instance_index, texel_hash)` pairs for every `Kind::Image` instance in
+    /// `scene` whose atlas page covers its UV rectangle, reusing cached crop digests from
+    /// `stamps` when available.
+    pub(super) fn collect_image_hashes(
+        scene: &Scene<'_>,
+        stamps: &ImageStamps,
+        out: &mut Vec<(u32, u64)>,
+    ) {
+        out.clear();
+        for (idx, inst) in scene.instances.iter().enumerate() {
+            if inst.kind() == Some(Kind::Image)
+                && let Some(hash) = stamps.crop_digest(scene, inst)
+            {
+                out.push((idx as u32, hash));
+            }
+        }
+    }
+
+    /// Updates or removes the cached texel hash for `Kind::Image` instance `idx` after an
+    /// in-place `recoloured` repaint so a subsequent scroll compares against the latest pixels.
+    pub(super) fn update_image_hash(
+        &mut self,
+        idx: u32,
+        scene: &Scene<'_>,
+        stamps: &ImageStamps,
+    ) {
+        let pos = self.image_hashes.binary_search_by_key(&idx, |&(i, _)| i);
+        match (stamps.crop_digest(scene, &scene.instances[idx as usize]), pos) {
+            (Some(hash), Ok(at)) => self.image_hashes[at].1 = hash,
+            (Some(hash), Err(at)) => self.image_hashes.insert(at, (idx, hash)),
+            (None, Ok(at)) => {
+                self.image_hashes.remove(at);
+            }
+            (None, Err(_)) => {}
+        }
+    }
+
+    /// Removes any cached texel hash for instance `idx` when a localized patch replaces a
+    /// `Kind::Image` slot with a non-image primitive (such as `Shape::hidden`).
+    pub(super) fn remove_image_hash(&mut self, idx: u32) {
+        if let Ok(at) = self.image_hashes.binary_search_by_key(&idx, |&(i, _)| i) {
+            self.image_hashes.remove(at);
+        }
+    }
+
+    fn image_hash(&self, idx: u32) -> Option<u64> {
+        lookup_image_hash(&self.image_hashes, idx)
+    }
+}
+
+fn lookup_image_hash(hashes: &[(u32, u64)], idx: u32) -> Option<u64> {
+    hashes.binary_search_by_key(&idx, |&(i, _)| i).ok().map(|at| hashes[at].1)
+}
+
+/// Whether scrolled `Kind::Image` instance `n` samples the exact same texels that previous-frame
+/// instance `m` drew.
+fn image_same(prev: &Prev, new_images: &[(u32, u64)], n: u32, m: u32) -> bool {
+    matches!((prev.image_hash(m), lookup_image_hash(new_images, n)), (Some(old), Some(new)) if old == new)
 }
 
 /// Rows `rect` of the new frame come from `dy` rows up of the old buffer (down when negative);
 /// `clean[t]` says tile `t` needs nothing more.
-pub(super) struct Shift {
+pub(super) struct Shift<'a> {
     pub rect: [u32; 4],
     pub dy: i32,
-    pub clean: Vec<bool>,
+    pub clean: &'a [bool],
+}
+
+/// Reusable scratch buffers for [`plan`], retained on [`CpuPainter`](super::CpuPainter) so
+/// steady scrolling frames avoid per-frame allocations and release memory on trim/rest.
+#[derive(Default)]
+pub(super) struct ScrollScratch {
+    by_key: Vec<(u64, u32)>,
+    votes: Vec<((i32, [u32; 4]), u32)>,
+    new_images: Vec<(u32, u64)>,
+    clean_atomic: Vec<AtomicBool>,
+    clean_bool: Vec<bool>,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    used_since_trim: bool,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_by_key: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_votes: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_new_images: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_tiles: usize,
+}
+
+impl ScrollScratch {
+    /// Clears contents while keeping warm capacity across buffer swaps (`CpuPainter::forget`).
+    pub(super) fn clear(&mut self) {
+        self.by_key.clear();
+        self.votes.clear();
+        self.new_images.clear();
+        self.clean_atomic.clear();
+        self.clean_bool.clear();
+    }
+
+    /// Periodic soft trim during active drawing: drops buffers to empty when unused since the
+    /// previous trim, otherwise shrinks post-burst slack using 2× hysteresis against recent peaks.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn trim_unused(&mut self) {
+        if !self.used_since_trim {
+            self.release_all();
+            return;
+        }
+        self.used_since_trim = false;
+        super::shrink_hysteresis(&mut self.by_key, self.peak_by_key);
+        super::shrink_hysteresis(&mut self.votes, self.peak_votes);
+        super::shrink_hysteresis(&mut self.new_images, self.peak_new_images);
+        super::shrink_hysteresis(&mut self.clean_atomic, self.peak_tiles);
+        super::shrink_hysteresis(&mut self.clean_bool, self.peak_tiles);
+        self.peak_by_key = 0;
+        self.peak_votes = 0;
+        self.peak_new_images = 0;
+        self.peak_tiles = 0;
+    }
+
+    /// Releases every retained scratch allocation to zero capacity on window rest.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn release_all(&mut self) {
+        super::clear_and_release(&mut self.by_key);
+        super::clear_and_release(&mut self.votes);
+        super::clear_and_release(&mut self.new_images);
+        super::clear_and_release(&mut self.clean_atomic);
+        super::clear_and_release(&mut self.clean_bool);
+        self.used_since_trim = false;
+        self.peak_by_key = 0;
+        self.peak_votes = 0;
+        self.peak_new_images = 0;
+        self.peak_tiles = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.by_key.capacity() * std::mem::size_of::<(u64, u32)>()
+            + self.votes.capacity() * std::mem::size_of::<((i32, [u32; 4]), u32)>()
+            + self.new_images.capacity() * std::mem::size_of::<(u32, u64)>()
+            + self.clean_atomic.capacity() * std::mem::size_of::<AtomicBool>()
+            + self.clean_bool.capacity() * std::mem::size_of::<bool>()
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacities(&self) -> (usize, usize, usize, usize) {
+        (
+            self.by_key.capacity(),
+            self.votes.capacity(),
+            self.clean_atomic.capacity(),
+            self.clean_bool.capacity(),
+        )
+    }
+}
+
+/// One validated self-copy on a retained surface: copy `width × height` pixels from `(src_x, src_y)`
+/// to `(dst_x, dst_y)`. Both source and destination rectangles lie strictly within target bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScrollBlit {
+    pub src_x: u32,
+    pub src_y: u32,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ScrollBlit {
+    /// Source rectangle `[x0, y0, x1, y1)` strictly inside the target surface.
+    pub(crate) const fn src_rect(self) -> [u32; 4] {
+        [self.src_x, self.src_y, self.src_x + self.width, self.src_y + self.height]
+    }
+
+    /// Destination rectangle `[x0, y0, x1, y1)` strictly inside the target surface.
+    pub(crate) const fn dst_rect(self) -> [u32; 4] {
+        [self.dst_x, self.dst_y, self.dst_x + self.width, self.dst_y + self.height]
+    }
+
+    /// Whether this self-copy is non-empty, moves vertically (`src_y != dst_y`), and keeps both
+    /// source and destination rectangles strictly inside `size`.
+    pub(crate) const fn is_valid_for(self, size: (u32, u32)) -> bool {
+        match (
+            self.src_x.checked_add(self.width),
+            self.src_y.checked_add(self.height),
+            self.dst_x.checked_add(self.width),
+            self.dst_y.checked_add(self.height),
+        ) {
+            (Some(src_x1), Some(src_y1), Some(dst_x1), Some(dst_y1)) => {
+                self.width > 0
+                    && self.height > 0
+                    && self.src_x == self.dst_x
+                    && self.src_y != self.dst_y
+                    && src_x1 <= size.0
+                    && src_y1 <= size.1
+                    && dst_x1 <= size.0
+                    && dst_y1 <= size.1
+            }
+            _ => false,
+        }
+    }
+}
+
+/// How a host with a retained surface updates it from a painted frame: an optional validated
+/// in-surface scroll self-blit, the dirty-only `uploads` strips to copy from the CPU buffer
+/// afterwards, and the conservative full changed footprint (`present_rects`) for non-scroll
+/// presenters, captures, and after-present damage tracking.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UploadPlan<'a> {
+    pub blit: Option<ScrollBlit>,
+    pub uploads: &'a [[u32; 4]],
+    pub present_rects: &'a [[u32; 4]],
+}
+
+/// Validates `scrolled` against a `size` surface and turns it into source/destination copy bounds.
+pub(super) fn blit_for(scrolled: Option<([u32; 4], i32)>, size: (u32, u32)) -> Option<ScrollBlit> {
+    let ([x0, y0, x1, y1], dy) = scrolled?;
+    if dy == 0 || x1 <= x0 || y1 <= y0 || x1 > size.0 || y1 > size.1 {
+        return None;
+    }
+    let src_y0 = i64::from(y0) - i64::from(dy);
+    let src_y1 = i64::from(y1) - i64::from(dy);
+    if src_y0 < 0 || src_y1 > i64::from(size.1) {
+        return None;
+    }
+    let blit = ScrollBlit {
+        src_x: x0,
+        src_y: src_y0 as u32,
+        dst_x: x0,
+        dst_y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    };
+    blit.is_valid_for(size).then_some(blit)
+}
+
+/// Whether every rectangle in `rects` is well-formed and clamped strictly inside `size`.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    allow(dead_code)
+)]
+pub(super) fn rects_within_bounds(rects: &[[u32; 4]], size: (u32, u32)) -> bool {
+    rects.iter().all(|&[x0, y0, x1, y1]| x0 <= x1 && x1 <= size.0 && y0 <= y1 && y1 <= size.1)
+}
+
+/// Whether any backdrop blur's sampled region (including its 1 px bilinear border) overlaps the
+/// source or destination rectangle of `blit`.
+pub(super) fn blur_overlaps_blit(blurs: &[(u32, super::backdrop::Record)], blit: ScrollBlit) -> bool {
+    let src = blit.src_rect();
+    let dst = blit.dst_rect();
+    blurs.iter().any(|(_, rec)| {
+        let bx0 = (rec.region[0].floor().max(0.0) as u32).saturating_sub(1);
+        let by0 = (rec.region[1].floor().max(0.0) as u32).saturating_sub(1);
+        let bx1 = (rec.region[2].ceil().max(0.0) as u32).saturating_add(1);
+        let by1 = (rec.region[3].ceil().max(0.0) as u32).saturating_add(1);
+        let overlaps = |r: [u32; 4]| bx0 < r[2] && bx1 > r[0] && by0 < r[3] && by1 > r[1];
+        overlaps(src) || overlaps(dst)
+    })
 }
 
 fn words(i: &Instance) -> &[u32; INSTANCE_WORDS] { bytemuck::cast_ref(i) }
@@ -59,67 +339,142 @@ fn movable(kind: Option<Kind>) -> bool {
 
 /// The shift that explains this frame, if one does: the whole-pixel `dy` most of the moved
 /// instances agree on, inside the clip they share.
-pub(super) fn plan(prev: &Prev, scene: &Scene<'_>, bins: &Bins, exec: &dyn super::raster::Exec) -> Option<Shift> {
+pub(super) fn plan<'a>(
+    prev: &Prev,
+    scene: &Scene<'_>,
+    bins: &Bins,
+    stamps: &ImageStamps,
+    exec: &dyn super::raster::Exec,
+    scratch: &'a mut ScrollScratch,
+) -> Option<Shift<'a>> {
+    scratch.used_since_trim = true;
     let old = &prev.instances;
     let voter = |i: &Instance| matches!(i.kind(), Some(Kind::Glyph | Kind::Rect));
     // The old voters by key, sorted: those with one key are a run.
-    let mut by_key: Vec<(u64, u32)> = old.iter().enumerate().filter(|(_, i)| voter(i)).map(|(m, i)| (key(i), m as u32)).collect();
-    by_key.sort_unstable();
+    scratch.by_key.clear();
+    scratch.by_key.extend(
+        old.iter().enumerate().filter(|(_, i)| voter(i)).map(|(m, i)| (key(i), m as u32)),
+    );
+    scratch.peak_by_key = scratch.peak_by_key.max(scratch.by_key.len());
+    scratch.by_key.sort_unstable();
     // Votes for (dy, the clip the content stayed inside); a frame has a handful of each.
-    let mut votes: Vec<((i32, [u32; 4]), u32)> = Vec::new();
+    scratch.votes.clear();
     for i in scene.instances.iter().filter(|i| voter(i)) {
         let k = key(i);
-        let at = by_key.partition_point(|e| e.0 < k);
+        let at = scratch.by_key.partition_point(|e| e.0 < k);
         // One vote each, for the smallest move that explains it: repeated glyphs (a column of
         // the same letter in code) match other lines too, and staying put (0) beats them.
-        let dy = by_key[at..].iter().take_while(|e| e.0 == k).map(|e| &old[e.1 as usize])
+        let dy = scratch.by_key[at..]
+            .iter()
+            .take_while(|e| e.0 == k)
+            .map(|e| &old[e.1 as usize])
             .filter(|o| i.clip == o.clip)
             .filter_map(|o| {
                 let dy = i.rect[1] - o.rect[1];
-                (dy.fract() == 0.0 && dy.abs() < scene.size.1 as f32 && moved_by(i, o, dy as i32)).then_some(dy)
+                (dy.fract() == 0.0 && dy.abs() < scene.size.1 as f32 && moved_by(i, o, dy as i32))
+                    .then_some(dy)
             })
             .min_by(|a, b| a.abs().total_cmp(&b.abs()));
         let Some(dy) = dy else { continue };
         let vote = (dy as i32, i.clip.map(f32::to_bits));
-        match votes.iter_mut().find(|v| v.0 == vote) {
+        match scratch.votes.iter_mut().find(|v| v.0 == vote) {
             Some(v) => v.1 += 1,
-            None => votes.push((vote, 1)),
+            None => scratch.votes.push((vote, 1)),
         }
     }
+    scratch.peak_votes = scratch.peak_votes.max(scratch.votes.len());
     // The move most agree on, if more in its clip moved by it than stayed put.
-    let &((dy, clip_bits), count) = votes.iter().filter(|v| v.0.0 != 0).max_by_key(|v| v.1)?;
-    if count < 8 || votes.iter().any(|v| v.0 == (0, clip_bits) && v.1 >= count) { return None; }
+    let &((dy, clip_bits), count) =
+        scratch.votes.iter().filter(|v| v.0.0 != 0).max_by_key(|v| v.1)?;
+    if count < 8 || scratch.votes.iter().any(|v| v.0 == (0, clip_bits) && v.1 >= count) {
+        return None;
+    }
     let clip = clip_bits.map(f32::from_bits);
     // Rows whose centres are where the clip is whole, now and `dy` rows back.
     let c = Clip::of(&Instance { clip, ..bytemuck::Zeroable::zeroed() });
     let inset = c.inset();
     let (w, h) = (scene.size.0 as f32, scene.size.1 as f32);
-    let whole = [(clip[0] + inset[0]).max(0.0), (clip[1] + inset[1]).max(0.0), (clip[2] - inset[2]).min(w), (clip[3] - inset[3]).min(h)];
+    let whole = [
+        (clip[0] + inset[0]).max(0.0),
+        (clip[1] + inset[1]).max(0.0),
+        (clip[2] - inset[2]).min(w),
+        (clip[3] - inset[3]).min(h),
+    ];
     let y0 = whole[1].max(whole[1] + dy as f32);
     let y1 = whole[3].min(whole[3] + dy as f32);
-    let rect = [(whole[0] - 0.5).ceil().max(0.0) as u32, (y0 - 0.5).ceil().max(0.0) as u32, ((whole[2] - 0.5).floor() + 1.0).max(0.0) as u32, ((y1 - 0.5).floor() + 1.0).max(0.0) as u32];
-    if rect[2] <= rect[0] || rect[3] <= rect[1] { return None; }
+    let rect = [
+        (whole[0] - 0.5).ceil().max(0.0) as u32,
+        (y0 - 0.5).ceil().max(0.0) as u32,
+        ((whole[2] - 0.5).floor() + 1.0).max(0.0) as u32,
+        ((y1 - 0.5).floor() + 1.0).max(0.0) as u32,
+    ];
+    if rect[2] <= rect[0] || rect[3] <= rect[1] {
+        return None;
+    }
     // A backdrop blur's pixels never move: its record is in place in the old tiles that held it,
     // so no tile drawn from them counts as moved.
-    if prev.bins.cols != bins.cols { return None; }
+    if prev.bins.cols != bins.cols {
+        return None;
+    }
+    // Precompute current-frame texel hashes once per `Kind::Image` instance when any page stamp
+    // changed or is untracked, so `same` verifies pixel content in O(log K) per tile without
+    // re-hashing an image across every tile it spans.
+    scratch.new_images.clear();
+    if !prev.image_hashes.is_empty() && !stamps.pages_unchanged(scene) {
+        Prev::collect_image_hashes(scene, stamps, &mut scratch.new_images);
+    }
+    scratch.peak_new_images = scratch.peak_new_images.max(scratch.new_images.len());
+    let new_images: &[(u32, u64)] = &scratch.new_images;
     // Any tile may have moved whole: instance for instance is the test, not the rect. Tile rows
     // go to threads.
-    let clean: Vec<AtomicBool> = (0..bins.tile_count()).map(|_| AtomicBool::new(false)).collect();
+    let tile_count = bins.tile_count();
+    scratch.peak_tiles = scratch.peak_tiles.max(tile_count);
+    if scratch.clean_atomic.len() < tile_count {
+        for a in &mut scratch.clean_atomic {
+            *a.get_mut() = false;
+        }
+        scratch.clean_atomic.resize_with(tile_count, || AtomicBool::new(false));
+    } else {
+        scratch.clean_atomic.truncate(tile_count);
+        for a in &mut scratch.clean_atomic {
+            *a.get_mut() = false;
+        }
+    }
+    let clean_atomic: &[AtomicBool] = &scratch.clean_atomic;
     let next = AtomicU32::new(0);
     exec.run(&|| loop {
         let ty = next.fetch_add(1, Ordering::Relaxed);
         if ty >= bins.rows { break; }
         for tx in 0..bins.cols {
             let t = (ty * bins.cols + tx) as usize;
-            let r = [tx * TILE_W, ty * TILE_H, ((tx + 1) * TILE_W).min(scene.size.0), ((ty + 1) * TILE_H).min(scene.size.1)];
-            if !bins.quiet[t] && tile_moved(prev, scene, bins, t, r, dy) { clean[t].store(true, Ordering::Relaxed); }
+            let r = [
+                tx * TILE_W,
+                ty * TILE_H,
+                ((tx + 1) * TILE_W).min(scene.size.0),
+                ((ty + 1) * TILE_H).min(scene.size.1),
+            ];
+            if !bins.quiet[t] && tile_moved(prev, scene, bins, stamps, new_images, t, r, dy) {
+                clean_atomic[t].store(true, Ordering::Relaxed);
+            }
         }
     });
-    Some(Shift { rect, dy, clean: clean.into_iter().map(AtomicBool::into_inner).collect() })
+    scratch.clean_bool.clear();
+    scratch.clean_bool.extend(scratch.clean_atomic.iter_mut().map(|a| *a.get_mut()));
+    Some(Shift { rect, dy, clean: &scratch.clean_bool })
 }
 
 /// Whether tile `t` (pixels `r`) draws what the old frame drew `dy` rows back.
-fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, t: usize, r: [u32; 4], dy: i32) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn tile_moved(
+    prev: &Prev,
+    scene: &Scene<'_>,
+    bins: &Bins,
+    stamps: &ImageStamps,
+    new_images: &[(u32, u64)],
+    t: usize,
+    r: [u32; 4],
+    dy: i32,
+) -> bool {
     let back = [r[0] as i32, r[1] as i32 - dy, r[2] as i32, r[3] as i32 - dy];
     if back[1] < 0 || back[3] > scene.size.1 as i32 { return false; }
     let ob = &prev.bins;
@@ -148,7 +503,7 @@ fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, t: usize, r: [u32; 4]
     let matches = |n: u32, m: u32| {
         let new_r = cut(bins.bounds[n as usize], tile);
         let old_r = cut(prev.bins.bounds[m as usize], back);
-        new_r == [old_r[0], old_r[1] + dy, old_r[2], old_r[3] + dy] && same(scene, bins, prev, n, m, dy, both)
+        new_r == [old_r[0], old_r[1] + dy, old_r[2], old_r[3] + dy] && same(scene, bins, prev, stamps, new_images, n, m, dy, both)
     };
     let mut news = bins.tile(t).iter().copied();
     // When tile `t` starts with an opaque box covering all of `r`, `Bins` culled everything
@@ -165,7 +520,18 @@ fn tile_moved(prev: &Prev, scene: &Scene<'_>, bins: &Bins, t: usize, r: [u32; 4]
 
 /// Whether new instance `n` draws over the tile what old instance `m` drew `dy` rows back:
 /// moved with the content, or one colour over `both` (the tile and its old place together).
-fn same(scene: &Scene<'_>, bins: &Bins, prev: &Prev, n: u32, m: u32, dy: i32, both: [f32; 4]) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn same(
+    scene: &Scene<'_>,
+    bins: &Bins,
+    prev: &Prev,
+    stamps: &ImageStamps,
+    new_images: &[(u32, u64)],
+    n: u32,
+    m: u32,
+    dy: i32,
+    both: [f32; 4],
+) -> bool {
     let (a, b) = (&scene.instances[n as usize], &prev.instances[m as usize]);
     let (wa, wb) = (words(a), words(b));
     let kind = a.kind();
@@ -180,6 +546,15 @@ fn same(scene: &Scene<'_>, bins: &Bins, prev: &Prev, n: u32, m: u32, dy: i32, bo
         return if marker { layer_same(bins, prev, n, m, 0) && layer_covers(scene, bins, n, both) } else { flat_over(a, both) || rows_alike(a, both) };
     }
     if !moved_by(a, b, dy) { return false; }
+    // An animated or mutated image rewrites texels in place at unchanged atlas UVs, so never treat
+    // a scrolled `Kind::Image` as unchanged unless its page stamp is unchanged or its sampled
+    // atlas texels match the prior frame.
+    if kind == Some(Kind::Image)
+        && stamps.page_changed(scene, a)
+        && !image_same(prev, new_images, n, m)
+    {
+        return false;
+    }
     // Its clip moved with it, or stayed put and cuts every row over both places alike.
     let clip_moved = a.clip[1] == b.clip[1] + dy as f32 && a.clip[3] == b.clip[3] + dy as f32;
     let clip_kept = a.clip[1] == b.clip[1] && a.clip[3] == b.clip[3] && clip_rows_alike(&Clip::of(a), both);

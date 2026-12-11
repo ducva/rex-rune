@@ -27,15 +27,18 @@ pub(crate) fn draw_default_ui(
         return;
     }
     renderer.set_fade_stops(rt.fade_stops());
-    renderer.set_element_shaders(rt.element_shaders());
-    renderer.set_layer_masks(rt.layer_masks());
-    renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
-    renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
-    renderer.set_backdrop_filters(rt.backdrop_filters());
-    let (clock_before, outlines_before) = (rt.text.atlas.clock(), rt.text.atlas.outlines.generation());
+    crate::frame::host_step::sync_effect_slices(renderer, rt);
+    let (clock_before, outlines_before, caches_before) = (
+        rt.text.atlas.clock(),
+        rt.text.atlas.outlines.generation(),
+        rt.text.atlas.resident_caches.len(),
+    );
     let paint = rt.paint_buffers_mut();
     renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
-    if rt.text.atlas.clock() != clock_before || rt.text.atlas.outlines.generation() != outlines_before {
+    if rt.text.atlas.clock() != clock_before
+        || rt.text.atlas.outlines.generation() != outlines_before
+        || rt.text.atlas.resident_caches.len() < caches_before
+    {
         rt.invalidate();
     }
     renderer.draw(encoder, target, clear);
@@ -98,6 +101,7 @@ fn try_consume_staged_pose_ui(
                             element_shaders: paint.element_shaders(),
                             layer_masks: paint.layer_masks(),
                             layer_motion_blurs: paint.layer_motion_blurs(),
+                            layer_drop_shadows: paint.layer_drop_shadows(),
                             viewport: size,
                             plan,
                             base_stream_rev,

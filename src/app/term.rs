@@ -2456,36 +2456,7 @@ mod tests {
             xs.sort_by(f32::total_cmp);
             xs
         };
-        let assert_scanner = |rt: &Runtime<Term>, scanner: &str| {
-            let runs: Vec<_> = rt
-                .elements()
-                .into_iter()
-                .filter_map(|e| Some((e.text?, e.rect, e.text_style?.family)))
-                .collect();
-            let cells: Vec<_> = runs
-                .iter()
-                .filter_map(|(text, rect, _)| match text.as_str() {
-                    "■" => Some(('■', rect[0])),
-                    "⬝" => Some(('⬝', rect[0])),
-                    _ => None,
-                })
-                .collect();
-            let expected: Vec<_> = scanner
-                .chars()
-                .enumerate()
-                .map(|(col, glyph)| (glyph, col as f32 * CELL_PT))
-                .collect();
-            assert_eq!(
-                cells, expected,
-                "scanner glyphs start at exact cell origins; text, rect and face: {runs:?}"
-            );
-            assert!(
-                runs.iter()
-                    .any(|(text, _, family)| text == "⬝"
-                        && family.as_deref() == Some(SCANNER_FAMILY)),
-                "the scanner dot must resolve to the fixture; text, rect and face: {runs:?}"
-            );
-
+        let assert_scanner = |rt: &mut Runtime<Term>, scanner: &str| {
             let xs = glyph_x(rt, SCANNER);
             assert_eq!(
                 xs.len(),
@@ -2500,6 +2471,38 @@ mod tests {
                     "{scanner}: glyph at {x} paints away from column {col} (x={origin})"
                 );
             }
+
+            // Rune can fit fallback symbols into a shaped run. Read the clusters in the
+            // rendered frame so this checks their cell origins regardless of batching.
+            let snapshot = rt.frame_snapshot(0.).snapshot;
+            let mut cells = Vec::new();
+            for command in &snapshot.commands {
+                let rune::PaintCommand::Text(run) = command else {
+                    continue;
+                };
+                for cluster in &run.clusters {
+                    let text = &run.display[cluster.bytes.clone()];
+                    if matches!(text, "■" | "⬝") {
+                        cells.push((
+                            text,
+                            run.baseline_origin[0] + cluster.x,
+                            run.resolved_family.as_ref(),
+                        ));
+                    }
+                }
+            }
+            assert_eq!(cells.len(), scanner.chars().count(), "{cells:?}");
+            for (col, ((text, x, _), glyph)) in cells.iter().zip(scanner.chars()).enumerate() {
+                let mut utf8 = [0; 4];
+                assert_eq!(*text, glyph.encode_utf8(&mut utf8), "{cells:?}");
+                assert!((x - col as f32 * CELL_PT).abs() < 0.01, "{cells:?}");
+            }
+            assert!(
+                cells
+                    .iter()
+                    .any(|&(text, _, face)| text == "⬝" && face == SCANNER_FAMILY),
+                "the scanner dot must resolve to the fixture: {cells:?}"
+            );
         };
 
         set_scanner(&mut rt, "        ");
@@ -2526,13 +2529,13 @@ mod tests {
             baseline,
             "after fallback, same VT frame"
         );
-        assert_scanner(&rt, first);
+        assert_scanner(&mut rt, first);
         for scanner in ["■■⬝⬝⬝⬝⬝⬝", "■■■■■■⬝⬝", "⬝⬝■■■■■■", "⬝⬝⬝⬝⬝⬝⬝■"]
         {
             set_scanner(&mut rt, scanner);
             rt.frame(1. / 60.);
             assert_eq!(glyph_x(&rt, LABEL), baseline, "scanner frame {scanner}");
-            assert_scanner(&rt, scanner);
+            assert_scanner(&mut rt, scanner);
         }
     }
 

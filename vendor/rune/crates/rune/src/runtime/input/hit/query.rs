@@ -147,7 +147,7 @@ impl RuntimeCore {
             self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
         } else { self.drawn_edges(i) };
         let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.tree.tables.node_inset(&self.tree.nodes[i]), edges.map(|v| v * s), k, s).map(|v| v / s);
-        let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s), false);
+        let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / s), false);
         let shown = intersect(r, c);
         contains(shown, x, y) && slant_contains(r, self.tree.nodes[i].vis.slant, x, y)
     }
@@ -178,7 +178,7 @@ impl RuntimeCore {
             self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
         } else { self.drawn_edges(i) };
         let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.tree.tables.node_inset(&self.tree.nodes[i]), edges.map(|v| v * s), k, s).map(|v| v / s);
-        let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s), false);
+        let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / s), false);
         let shown = intersect(r, c);
         if !(shown[0] < shown[2] && shown[1] < shown[3]) {
             return None;
@@ -188,7 +188,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn screen_clip_of_parent(&self, parent: Option<usize>) -> [f32; 4] {
-        screen_clip_of(parent, &self.paint.inh_scratch, &self.paint.turn_scratch)
+        screen_clip_of(parent, &self.paint.inh_scratch, &self.paint.inh_clips, &self.paint.inh_cold, &self.paint.turn_scratch)
     }
 
     /// Unmounted in this commit (an instant removal), though still listed until the next.
@@ -232,29 +232,6 @@ impl RuntimeCore {
     pub(in crate::runtime) fn top_hit(&self, x: f32, y: f32) -> Option<usize> {
         if self.modal_blocking_point(x, y).is_some() { return None; }
         self.top_hit_where(x, y, |_| true)
-    }
-
-    /// Queues `Action::PointerMove` for every allowed ancestor of `top` (including `top`) whose
-    /// hit rect contains `(x, y)` and carries `El::on_pointer_move`, in ascending paint order.
-    pub(in crate::runtime) fn queue_pointer_move_hits(&mut self, x: f32, y: f32, top: usize) {
-        if self.tree.fresh_input_indices().is_some_and(|idx| !idx.has_pointer_move) {
-            return;
-        }
-        let mut matched = Vec::new();
-        self.for_each_hit_at(x, y, |id, rect| {
-            if self.hit_contains(id, rect, x, y)
-                && let Some(&i) = self.tree.node_index.get(&id)
-                && self.allowed(i)
-                && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_pointer_move.is_some())
-                && self.node_holds(i, top)
-            {
-                matched.push(i);
-            }
-        });
-        for i in matched {
-            let point = self.pointer_event(i, x, y);
-            self.frame.queue.push(Action::PointerMove(self.tree.nodes[i].path.to_string(), point));
-        }
     }
 
     /// Whether a `Ctrl` + primary press at view point `(x, y)` stays a primary press on macOS
@@ -378,14 +355,14 @@ impl RuntimeCore {
             let cache = self.hit.disabled_cursor_cache.borrow();
             cache.stamp != Some(stamp)
                 || (!order.is_empty()
-                    && !cache.entries.iter().all(|&(k, i, _)| order.get(k as usize).copied() == Some(i as usize)))
+                    && !cache.entries.iter().all(|&(k, i, _)| order.get(k as usize).copied() == Some(i)))
         };
         if needs_rebuild {
             let mut cache = self.hit.disabled_cursor_cache.borrow_mut();
             cache.entries.clear();
             let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
             for k in 0..count {
-                let i = if order.is_empty() { k } else { order[k] };
+                let i = if order.is_empty() { k } else { order[k] as usize };
                 if self.tree.has_disabled && self.is_disabled_control(i) {
                     let wants_default = has_default && !self.disabled_cursor_suppressed(i);
                     let has_cursor = !wants_default
@@ -436,7 +413,7 @@ impl RuntimeCore {
             }
             if self.cursor_node_visible_at(i, x, y) {
                 if let Some(ht) = hit_target && !order.is_empty() {
-                    let rank = *ht_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx == ht));
+                    let rank = *ht_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx as usize == ht));
                     if rank.is_some_and(|r| k <= r) {
                         break;
                     }
@@ -446,7 +423,7 @@ impl RuntimeCore {
                     && let Some(base) = base_hit
                     && !order.is_empty()
                 {
-                    let rank = *base_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx == base));
+                    let rank = *base_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx as usize == base));
                     if rank.is_some_and(|r| k <= r) {
                         continue;
                     }
@@ -513,11 +490,15 @@ impl RuntimeCore {
     /// `top` is the `top_hover_hit` at `(x, y)`.
     pub(in crate::runtime) fn hover_target(&self, top: Option<usize>, x: f32, y: f32) -> Option<usize> {
         let top = top?;
-        let i = self.find_hit_at(x, y, |id, r| {
-            if !self.hit_contains(id, r, x, y) { return None; }
-            let i = *self.tree.node_index.get(&id)?;
-            (!self.tree.nodes[i].focus.hover_below && self.is_primary_target(i)).then_some(i)
-        })?;
+        let i = if !self.tree.nodes[top].focus.hover_below && self.is_primary_target(top) {
+            top
+        } else {
+            self.find_hit_at(x, y, |id, r| {
+                if !self.hit_contains(id, r, x, y) { return None; }
+                let i = *self.tree.node_index.get(&id)?;
+                (!self.tree.nodes[i].focus.hover_below && self.is_primary_target(i)).then_some(i)
+            })?
+        };
         let h = self.resolve_selectable_target(i, x, y);
         (self.node_holds(h, top) || self.node_holds(top, h)).then_some(h)
     }

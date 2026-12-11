@@ -86,7 +86,7 @@ jobs:
         # A re-copy at a Rune bump must bring the #271 tests back with the patch.
         run: |
           manifest=vendor/rune-accesskit-atspi-common/Cargo.toml
-          cargo test --locked --manifest-path "$manifest" -- --list > "$RUNNER_TEMP/atspi-tests.txt"
+          cargo test --locked --manifest-path "$manifest" --lib -- adapter::tests:: --list > "$RUNNER_TEMP/atspi-tests.txt"
           for name in \
             scrolling_a_clipping_view_adds_rows_it_brings_into_view \
             growing_a_clipping_view_adds_rows_it_uncovers \

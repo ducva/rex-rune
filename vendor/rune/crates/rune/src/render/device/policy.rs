@@ -2,6 +2,9 @@
 //! `set_gpu_experimental_features`, `set_gpu_memory_policy`, `set_gpu_limits`,
 //! `set_gpu_power_preference`, `set_pipeline_cache`).
 
+#[cfg(not(target_arch = "wasm32"))]
+mod adapter;
+
 use super::super::prewarm;
 
 /// Starts the GPU device and Rune's render pipeline on a thread, so they're ready when the first
@@ -22,6 +25,11 @@ pub fn prewarm_gpu() {
     prewarm::start();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prewarm_gpu_for(mode: crate::CpuFirst) {
+    prewarm::start_for(mode);
+}
+
 /// Chooses `backend` (as `App::gpu_backend` does), then starts `prewarm_gpu`'s thread on it, so an
 /// app that picks a backend other than the default never prewarms on the default and restarts.
 /// `App::gpu_backend` with the same backend afterwards changes nothing. On iOS it only chooses: call
@@ -29,6 +37,23 @@ pub fn prewarm_gpu() {
 /// `metal-backend`, it is `prewarm_gpu`.
 pub fn prewarm_gpu_on(backend: crate::GpuBackend) {
     choose_then_start(backend, choose_gpu_backend, prewarm::start);
+}
+
+/// Whether speculative macOS startup prewarm (`prewarm_gpu` / `prewarm::start_for`) should skip
+/// spawning a background GPU thread because the process will open on `CpuPainter`
+/// (`CpuFirst::Only`, `RUNE_CPU_FIRST=only`, or no Metal device under `CpuFirst::Auto` +
+/// `Policy::Automatic`). Never invokes `has_metal_device` when the resolved mode is
+/// `CpuFirst::Only`, `CpuFirst::Off`, or when `Policy::Pinned` is active.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(in crate::render) fn should_skip_macos_prewarm(
+    mode: crate::window::CpuFirst,
+    cpu_first_env: Option<&str>,
+    policy: crate::gpu::fallback::Policy,
+    has_metal_device: impl FnOnce() -> bool,
+) -> bool {
+    mode.resolve(cpu_first_env)
+        .macos_opens_on_cpu_lazy(policy, false, has_metal_device)
 }
 
 /// `choose` before `start`: a thread started first would run on the old backend.
@@ -297,8 +322,22 @@ pub(crate) fn reopen_prewarm() {
 
 /// Process-wide cache of native `wgpu::Instance`s keyed by `(backends, display_gen)` and whether
 /// the instance is a Linux direct-driver Vulkan instance.
+///
+/// Lock invariant: never held across `wgpu::Instance::new` or across dropping a replaced,
+/// redundant, or evicted `wgpu::Instance`, so `wgpu-hal` `log::*` callbacks never execute under
+/// this mutex.
 #[cfg(not(target_arch = "wasm32"))]
 static MADE_INSTANCES: std::sync::Mutex<Vec<((wgpu::Backends, u64), bool, wgpu::Instance)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Process-wide cache of Windows DX12 `DxgiFromHwnd` `wgpu::Instance`s used when automatic
+/// `Cpu -> Gpu` handover (or opaque `Software` reattach) lands on WARP.
+///
+/// Lock invariant: never held across `wgpu::Instance::new` or across dropping a replaced/redundant
+/// `wgpu::Instance`, and `Gpu::wgpu_dx12_hwnd_instance` never holds `GPU_INIT`, so `wgpu-hal`
+/// `log::*` callbacks and diagnostic hooks can never deadlock on re-entry.
+#[cfg(target_os = "windows")]
+static MADE_DX12_HWND_INSTANCES: std::sync::Mutex<Vec<(wgpu::Backends, bool, wgpu::Instance)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Active Linux `winit` display handle (Wayland or X11) registered for the lifetime of an
@@ -310,16 +349,32 @@ static LINUX_DISPLAY: std::sync::Mutex<(u64, Option<winit::event_loop::OwnedDisp
 
 /// Registers or clears the active Linux windowing display handle for GLES/EGL instance creation,
 /// evicting any display-bound cached `wgpu::Instance`s so handles are never retained past exit.
+///
+/// Evicted `wgpu::Instance`s are moved out of `MADE_INSTANCES` and dropped strictly after the
+/// cache mutex is released so `wgpu-hal` `log::*` callbacks never run under the lock.
 #[cfg(target_os = "linux")]
 pub(crate) fn set_linux_display_handle(handle: Option<winit::event_loop::OwnedDisplayHandle>) {
-    {
+    let prev_handle = {
         let mut slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
         let next = slot.0.wrapping_add(1);
         slot.0 = if next == 0 { 1 } else { next };
-        slot.1 = handle;
-    }
-    let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
-    made.retain(|((_, display_gen), _, _)| *display_gen == 0);
+        std::mem::replace(&mut slot.1, handle)
+    };
+    let evicted = {
+        let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < made.len() {
+            if made[i].0.1 != 0 {
+                evicted.push(made.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    };
+    drop(evicted);
+    drop(prev_handle);
 }
 
 #[cfg(target_os = "linux")]
@@ -333,6 +388,23 @@ fn linux_display_handle() -> Option<winit::event_loop::OwnedDisplayHandle> {
 pub(super) fn linux_display_gen() -> u64 {
     let slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
     if slot.1.is_some() { slot.0 } else { 0 }
+}
+
+/// Monotonic epoch incremented on every [`set_linux_display_handle`] transition (both registration
+/// and teardown), preventing stale cache inserts even across a `0 -> N -> 0` transition while
+/// `wgpu::Instance::new` was in flight.
+#[cfg(target_os = "linux")]
+fn linux_display_epoch() -> u64 {
+    LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner()).0
+}
+
+/// Atomically snapshots `(display_gen, epoch)` from `LINUX_DISPLAY` so the cache key's
+/// `display_gen` and the insertion-time `expected_gen` validation come from the same state.
+#[cfg(target_os = "linux")]
+fn linux_display_state() -> (u64, u64) {
+    let slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    let display_gen = if slot.1.is_some() { slot.0 } else { 0 };
+    (display_gen, slot.0)
 }
 
 /// Whether `instance` is one of Rune's cached Linux `Backends::VULKAN`-only instances (excluding
@@ -379,6 +451,10 @@ pub(super) fn base_instance_descriptor(backends: wgpu::Backends) -> wgpu::Instan
 /// Looks up or creates a cached native `wgpu::Instance`, scoping Linux GL-capable instances to
 /// the active display handle generation so Vulkan-only and lazy GL instances never collide,
 /// windowed apps bind to Wayland/X11 EGL, and headless work uses surfaceless EGL.
+///
+/// Releases `MADE_INSTANCES` before invoking `create` (and before dropping any retired instance)
+/// so `wgpu-hal` `log::*` hooks triggered during `wgpu::Instance::new` never run under the cache
+/// lock.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn cached_wgpu_instance(
     backends: wgpu::Backends,
@@ -386,272 +462,32 @@ pub(super) fn cached_wgpu_instance(
     create: impl FnOnce() -> (wgpu::Instance, bool),
 ) -> wgpu::Instance {
     #[cfg(target_os = "linux")]
-    let display_gen = if backends.contains(wgpu::Backends::GL) { linux_display_gen() } else { 0 };
+    let gl_display = backends.contains(wgpu::Backends::GL);
+    #[cfg(target_os = "linux")]
+    let (display_gen, expected_gen) = if gl_display { linux_display_state() } else { (0, 0) };
     #[cfg(not(target_os = "linux"))]
-    let display_gen = 0u64;
-    let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
-    crate::gpu::health::cached_instance(
-        &mut made,
+    let (display_gen, expected_gen) = (0u64, 0u64);
+    crate::gpu::health::cached_instance_unlocked(
+        &MADE_INSTANCES,
         (backends, display_gen),
         unlimited_vulkan,
         crate::gpu::health::instance_is_current,
+        expected_gen,
+        || {
+            #[cfg(target_os = "linux")]
+            {
+                if gl_display { linux_display_epoch() } else { 0 }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                0
+            }
+        },
         create,
     )
 }
 
 impl super::Gpu {
-    /// Whether pre-window `warm_gpu` on Linux should defer until `EventLoop::run_app` registers
-    /// the windowing display handle (avoids creating a surfaceless EGL GL device).
-    #[cfg(target_os = "linux")]
-    pub(crate) fn defer_linux_gl_warmup() -> bool {
-        defer_linux_gl_warmup(Self::active_backends(), linux_display_gen())
-    }
-
-    /// Whether pre-display warm-up on Linux deferred lazy GL fallback because no windowing
-    /// display handle is registered yet (`display_gen == 0`).
-    #[cfg(target_os = "linux")]
-    pub(crate) fn linux_pre_display_gl_deferred() -> bool {
-        linux_display_gen() == 0 && crate::gpu::backend::linux_lazy_gl_enabled()
-    }
-
-    /// Whether a pre-display warmed software Vulkan device (`lavapipe`) should be deferred until
-    /// `EventLoop::run_app` registers the display handle so hardware GL/GLES is not preempted.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn defer_linux_software_warmup(gpu: &super::Gpu) -> bool {
-        Self::linux_pre_display_gl_deferred()
-            && crate::gpu::fallback::is_software_adapter(&gpu.adapter.get_info())
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn is_cached_vulkan_instance(instance: &wgpu::Instance) -> bool {
-        is_cached_vulkan_instance(instance)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn allow_linux_gl_for_pick(instance: &wgpu::Instance, presented: bool) -> bool {
-        crate::gpu::backend::linux_lazy_gl_enabled()
-            && is_cached_vulkan_instance(instance)
-            && allow_linux_lazy_gl_for_display(presented, linux_display_gen())
-    }
-
-    /// Runs `pick_quiet` on `instance`, lazily probing a cached `Backends::GL` instance on Linux
-    /// only when no usable hardware Vulkan adapter is found (never loading `libEGL` on healthy
-    /// Vulkan machines, and skipping GL during pre-display warm-up when `display_gen == 0`).
-    /// Caller must hold `GPU_INIT`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn pick_quiet_with_linux_gl_locked(
-        instance: &mut wgpu::Instance,
-        surface: Option<&wgpu::Surface<'_>>,
-        presented: bool,
-    ) -> Result<crate::gpu::pick::Pick, String> {
-        let primary = crate::gpu::pick::pick_quiet(instance, surface, presented);
-        #[cfg(target_os = "linux")]
-        {
-            let allow_gl = surface.is_none() && Self::allow_linux_gl_for_pick(instance, presented);
-            let mut gl_inst = None;
-            let choice = crate::gpu::fallback::pick_with_lazy_gl(
-                primary,
-                allow_gl,
-                |p| p.policy() == crate::gpu::fallback::Policy::Pinned,
-                |p| crate::gpu::fallback::is_software_adapter(&p.adapter.get_info()),
-                || {
-                    let gl = Self::wgpu_instance_on(wgpu::Backends::GL, false);
-                    let picked = crate::gpu::pick::pick_quiet(&gl, None, presented)?;
-                    gl_inst = Some(gl);
-                    Ok(picked)
-                },
-            )?;
-            return Ok(match choice {
-                crate::gpu::fallback::LazyGlChoice::Primary(pick) => pick,
-                crate::gpu::fallback::LazyGlChoice::Gl(pick) => {
-                    *instance = gl_inst.expect("lazy GL pick must record its instance");
-                    pick
-                }
-            });
-        }
-        #[cfg(not(target_os = "linux"))]
-        primary
-    }
-
-    /// Lazily switches `instance` to `Backends::GL` after all Vulkan adapters failed device
-    /// creation in `try_picked_once_locked`. Caller must hold `GPU_INIT`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn try_linux_gl_fallback_locked(
-        instance: &mut wgpu::Instance,
-        tried_gl: &mut bool,
-        tried: &mut Vec<crate::gpu::fallback::Candidate>,
-        allow_fallback: bool,
-        presented: bool,
-    ) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            if !allow_fallback || *tried_gl || !Self::allow_linux_gl_for_pick(instance, presented) {
-                return false;
-            }
-            *tried_gl = true;
-            tried.clear();
-            *instance = Self::wgpu_instance_on(wgpu::Backends::GL, false);
-            true
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (instance, tried_gl, tried, allow_fallback, presented);
-            false
-        }
-    }
-
-    /// Returns a lazy `Backends::GL` `SwitchBackend` fallback for `surface_setup::instance_fallback`
-    /// on Linux once Vulkan adapters on an unlimited instance fail.
-    #[cfg(target_os = "linux")]
-    pub(in crate::render) fn linux_gl_instance_fallback(
-        can_switch_gl: bool,
-        allow_widen: bool,
-        kind: crate::gpu::fallback::Failure,
-    ) -> Option<super::super::surface_setup::InstanceFallback> {
-        use crate::gpu::fallback::Failure;
-        if can_switch_gl
-            && allow_widen
-            && matches!(
-                kind,
-                Failure::DeviceCreate
-                    | Failure::SurfaceUnsupported
-                    | Failure::SurfaceRefused
-                    | Failure::ShaderRejected
-            )
-        {
-            Some(super::super::surface_setup::InstanceFallback::SwitchBackend(
-                Self::wgpu_instance_for(wgpu::Backends::GL),
-            ))
-        } else {
-            None
-        }
-    }
-
-    /// Picks the initial adapter for `try_setup_on_with_fallback`. On Linux, keeps the default
-    /// `Backends::VULKAN`-only probe untouched whenever a usable hardware Vulkan adapter exists
-    /// (zero `libEGL` init), and lazily creates a `Backends::GL` instance only when no hardware
-    /// Vulkan adapter is found (recreating a window surface on GL only if GL has a better adapter).
-    #[cfg(not(target_arch = "wasm32"))]
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::render) fn pick_first_adapter_for_setup<S>(
-        instance: &mut wgpu::Instance,
-        surface: &mut Option<S>,
-        tried_linux_gl: &mut bool,
-        policy_override: Option<crate::gpu::fallback::Policy>,
-        translucent: bool,
-        make_surface: &mut impl FnMut(&wgpu::Instance) -> Result<S, String>,
-        surface_ref: impl Fn(&S) -> Option<&wgpu::Surface<'_>>,
-    ) -> Result<(wgpu::Adapter, crate::gpu::fallback::Policy, Option<String>), super::super::SurfaceSetupError> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (tried_linux_gl, make_surface);
-            let surf = surface.as_ref().and_then(&surface_ref);
-            Self::pick_first_adapter(instance, surf, policy_override, translucent)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use crate::gpu::fallback::{self, Failure, LazyGlChoice, Policy};
-            let surf = surface.as_ref().and_then(&surface_ref);
-            let allow_gl = !*tried_linux_gl
-                && crate::gpu::backend::linux_lazy_gl_enabled()
-                && is_cached_vulkan_instance(instance)
-                && !Self::is_direct_driver_instance(instance);
-            if !allow_gl {
-                return Self::pick_first_adapter(instance, surf, policy_override, translucent);
-            }
-            let has_surface = surf.is_some();
-            let primary = Self::pick_first_adapter_quiet(instance, surf, policy_override, translucent);
-            let pinned_by_env = Self::env_fallback_policy() == Policy::Pinned;
-            let vk_had_adapter = primary.is_ok();
-            let mut switched: Option<(wgpu::Instance, Option<S>)> = None;
-            let mut restore_err: Option<super::super::SurfaceSetupError> = None;
-            let choice = fallback::pick_with_lazy_gl(
-                primary,
-                true,
-                |_| pinned_by_env,
-                |(adapter, _, _)| fallback::is_software_adapter(&adapter.get_info()),
-                || {
-                    *tried_linux_gl = true;
-                    let gl = Self::wgpu_instance_for(wgpu::Backends::GL);
-                    let gl_adapters = Self::enumerate_adapters_serialized(&gl);
-                    let worth_trying = if vk_had_adapter {
-                        gl_adapters.iter().any(|a| !fallback::is_software_adapter(&a.get_info()))
-                    } else {
-                        !gl_adapters.is_empty()
-                    };
-                    if !worth_trying {
-                        return Err(super::super::SurfaceSetupError {
-                            kind: Failure::DeviceCreate,
-                            message: "no better GL adapter".into(),
-                        });
-                    }
-                    if !has_surface {
-                        let picked = Self::pick_first_adapter_quiet(&gl, None, policy_override, translucent)?;
-                        switched = Some((gl, None));
-                        return Ok(picked);
-                    }
-                    drop(surface.take());
-                    let gl_surface = match make_surface(&gl) {
-                        Ok(s) => s,
-                        Err(message) => {
-                            if vk_had_adapter
-                                && let Err(msg) = make_surface(instance).map(|s| *surface = Some(s))
-                            {
-                                restore_err = Some(super::super::SurfaceSetupError {
-                                    kind: Failure::SurfaceCreate,
-                                    message: msg,
-                                });
-                            }
-                            return Err(super::super::SurfaceSetupError {
-                                kind: Failure::SurfaceCreate,
-                                message,
-                            });
-                        }
-                    };
-                    match Self::pick_first_adapter_quiet(&gl, surface_ref(&gl_surface), policy_override, translucent) {
-                        Ok(picked) if !vk_had_adapter || !fallback::is_software_adapter(&picked.0.get_info()) => {
-                            switched = Some((gl, Some(gl_surface)));
-                            Ok(picked)
-                        }
-                        res => {
-                            drop(gl_surface);
-                            if vk_had_adapter
-                                && let Err(msg) = make_surface(instance).map(|s| *surface = Some(s))
-                            {
-                                restore_err = Some(super::super::SurfaceSetupError {
-                                    kind: Failure::SurfaceCreate,
-                                    message: msg,
-                                });
-                            }
-                            Err(res.err().unwrap_or_else(|| super::super::SurfaceSetupError {
-                                kind: Failure::DeviceCreate,
-                                message: "no hardware GL adapter for surface".into(),
-                            }))
-                        }
-                    }
-                },
-            );
-            if let Some(err) = restore_err {
-                return Err(err);
-            }
-            match choice {
-                Ok(LazyGlChoice::Primary(picked)) => Ok(picked),
-                Ok(LazyGlChoice::Gl(picked)) => {
-                    let (gl, gl_surface) = switched.expect("lazy GL pick must record its instance");
-                    *instance = gl;
-                    if let Some(s) = gl_surface {
-                        *surface = Some(s);
-                    }
-                    Ok(picked)
-                }
-                Err(err) => {
-                    crate::gpu::pick::report_failure(&err.message);
-                    Err(err)
-                }
-            }
-        }
-    }
-
     /// Why this adapter requires whole-frame rendering and presentation (skipping partial-damage
     /// redraws and DX12 `Present1` `pDirtyRects`), or `None` when partial presentation is safe.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -676,25 +512,41 @@ impl super::Gpu {
 
     /// Cached DX12 `wgpu::Instance` configured with `Dx12SwapchainKind::DxgiFromHwnd`, used on
     /// Windows when automatic `Cpu -> Gpu` handover (or opaque `Software` reattach) lands on WARP.
+    ///
+    /// Lock invariant: holds neither `GPU_INIT` nor `MADE_DX12_HWND_INSTANCES` across
+    /// `create_with_fxc_fallback` / `wgpu::Instance::new`, across dropping a replaced/redundant
+    /// instance, or across `flush_fallback_notice`. Windows DX12 instance creation never touches
+    /// Vulkan loaders or D3D12 device-removal serialization, and `wgpu-hal` emits `log::*` calls
+    /// during DX12 init, so keeping both locks unheld prevents re-entrant `log` subscribers and
+    /// diagnostic hooks from deadlocking.
     #[cfg(target_os = "windows")]
     pub(crate) fn wgpu_dx12_hwnd_instance() -> wgpu::Instance {
-        let _serial = super::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        static MADE: std::sync::Mutex<Vec<(wgpu::Backends, bool, wgpu::Instance)>> =
-            std::sync::Mutex::new(Vec::new());
         let backends = Self::default_backends();
-        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-        crate::gpu::health::cached_instance(
-            &mut made,
+        let instance = crate::gpu::health::cached_instance_unlocked(
+            &MADE_DX12_HWND_INSTANCES,
             backends,
             false,
             crate::gpu::health::instance_is_current,
+            0,
+            || 0,
             || {
-                let mut desc = Self::instance_descriptor(backends, false);
-                desc.backend_options.dx12.presentation_system =
-                    wgpu::Dx12SwapchainKind::DxgiFromHwnd;
-                (wgpu::Instance::new(desc), false)
+                let instance = crate::gpu::dx12_compiler::create_with_fxc_fallback(
+                    Self::dx12_compiler(),
+                    |compiler| {
+                        let mut desc = Self::instance_descriptor(backends, false);
+                        desc.backend_options.dx12.presentation_system =
+                            wgpu::Dx12SwapchainKind::DxgiFromHwnd;
+                        desc.backend_options.dx12.shader_compiler = compiler;
+                        wgpu::Instance::new(desc)
+                    },
+                    crate::gpu::dx12_compiler::instance_has_dx12,
+                    crate::gpu::dx12_compiler::latch_fxc_fallback,
+                );
+                (instance, false)
             },
-        )
+        );
+        crate::gpu::dx12_compiler::flush_fallback_notice();
+        instance
     }
 
     /// Whether `self.instance` borrows the same DX12 `IDXGIFactory4` instance as `other`.
@@ -761,37 +613,5 @@ pub(super) fn report_gpu_allocations(device: wgpu::Device) {
 mod experimental_tests;
 
 #[cfg(test)]
-mod linux_gl_policy_tests {
-    use super::{allow_linux_lazy_gl_for_display, defer_linux_gl_warmup};
-
-    #[test]
-    fn linux_gl_warmup_and_lazy_probe_defer_until_display_handle_is_registered() {
-        assert!(defer_linux_gl_warmup(wgpu::Backends::GL, 0));
-        assert!(!defer_linux_gl_warmup(wgpu::Backends::GL, 1));
-        assert!(!defer_linux_gl_warmup(wgpu::Backends::VULKAN, 0));
-        assert!(!defer_linux_gl_warmup(wgpu::Backends::VULKAN, 1));
-
-        // Pre-display warm-up (presented = true, display_gen = 0) skips lazy GL fallback;
-        // once run_app registers the display handle (display_gen > 0) or for headless work
-        // (presented = false), lazy GL fallback is allowed.
-        assert!(!allow_linux_lazy_gl_for_display(true, 0));
-        assert!(allow_linux_lazy_gl_for_display(true, 1));
-        assert!(allow_linux_lazy_gl_for_display(false, 0));
-        assert!(allow_linux_lazy_gl_for_display(false, 1));
-    }
-
-    #[test]
-    fn instance_cache_keys_separate_vulkan_and_gl_across_display_generations() {
-        let mut cache: Vec<((wgpu::Backends, u64), bool, &'static str)> = Vec::new();
-        let vk = crate::gpu::health::cached_instance(&mut cache, (wgpu::Backends::VULKAN, 0), false, |_| true, || ("vk", false));
-        let gl_headless = crate::gpu::health::cached_instance(&mut cache, (wgpu::Backends::GL, 0), false, |_| true, || ("gl-headless", false));
-        let gl_window = crate::gpu::health::cached_instance(&mut cache, (wgpu::Backends::GL, 1), false, |_| true, || ("gl-window", false));
-        assert_eq!(vk, "vk");
-        assert_eq!(gl_headless, "gl-headless");
-        assert_eq!(gl_window, "gl-window");
-        assert_eq!(cache.len(), 3);
-        // Re-querying returns the exact matching entry without colliding.
-        assert_eq!(crate::gpu::health::cached_instance(&mut cache, (wgpu::Backends::VULKAN, 0), false, |_| true, || panic!("cache hit")), "vk");
-        assert_eq!(crate::gpu::health::cached_instance(&mut cache, (wgpu::Backends::GL, 1), false, |_| true, || panic!("cache hit")), "gl-window");
-    }
-}
+#[path = "policy/linux_gl_tests.rs"]
+mod linux_gl_policy_tests;

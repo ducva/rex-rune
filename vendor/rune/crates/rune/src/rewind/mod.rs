@@ -32,6 +32,8 @@
 //! # ;
 //! ```
 
+#![forbid(unsafe_code)]
+
 mod bundle;
 pub mod capture;
 mod clip;
@@ -43,13 +45,15 @@ mod track;
 #[cfg(test)]
 mod fast_tests;
 #[cfg(test)]
+mod ring_tests;
+#[cfg(test)]
 mod tests;
 
 pub use bundle::Bundle;
 pub use clip::{Change, Clip, Shot};
 pub use scrub::{Keyed, Scrub, Sent};
 
-pub(crate) use tape::quantize;
+pub(crate) use tape::{Q, quantize};
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -153,7 +157,19 @@ impl Rewind {
         self.lock().record_unchanged(writer_id, t, viewport)
     }
 
-    /// Active soft trim: O(1) 2× hysteresis shrink of slack capacities without O(words) compaction.
+    #[inline]
+    pub(crate) fn record_slot_deltas(
+        &self,
+        writer_id: u64,
+        t: f64,
+        viewport: (f32, f32),
+        deltas: &[(u64, tape::Q, bool)],
+    ) -> bool {
+        self.lock().record_slot_deltas(writer_id, t, viewport, deltas)
+    }
+
+    /// Active soft trim (30 s cadence): compacts dead element IDs past threshold and tightens
+    /// slack buffer capacities.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn trim_unused(&self) {
         self.lock().trim_unused();

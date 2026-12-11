@@ -197,9 +197,11 @@ impl RuntimeCore {
         let moved = st.offset != before;
         if moved {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
-            if track_hand { st.hand_moved(now); }
         }
         st.land(stick);
+        if moved && track_hand {
+            self.note_hand_scroll_step(id, now);
+        }
         self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
         log_event!(self, "wheel {dy:.1}");
         let new_offset = self
@@ -207,7 +209,7 @@ impl RuntimeCore {
             .scrolls
             .get(&id)
             .map_or(rune_motion::Vec2::ZERO, |s| rune_motion::Vec2::new(s.x.offset as f32, s.offset as f32));
-        if moved { self.pointer.scroll_cancels_press(&self.tree, id); }
+        if moved { self.scroll_cancels_press(id); }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
         if self.paint.has_active_retained_layers() {
             let _ = self.route_wheel_to_retained_pose(id, new_offset, rune_motion::Vec2::new(0.0, -dy), moved);
@@ -341,16 +343,18 @@ impl RuntimeCore {
         if moved {
             st.mode = st.mode.to_wheel(curve);
             st.moved();
-            if track_hand { st.hand_moved(now); }
         } else if easing {
             // Sent back to where it is (a flick back before the next frame): it stays put, as
             // Chromium's does, rather than finishing the ease the notch before started.
             st.land(stick);
         }
+        if moved && track_hand {
+            self.note_hand_scroll_step(id, now);
+        }
         self.wheel_input_begins();
         if moved {
             log_event!(self, "wheel-notch {dy:.1}");
-            self.pointer.scroll_cancels_press(&self.tree, id);
+            self.scroll_cancels_press(id);
         }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
         if self.paint.has_active_retained_layers() {
@@ -376,10 +380,10 @@ impl RuntimeCore {
         }
         if velocity != 0.0 && self.tracks_hand_scroll_hover() {
             let now = self.now_clock();
-            if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.hand_moved(now); }
+            self.note_hand_scroll_step(id, now);
         }
         log_event!(self, "fling {velocity:.0}");
-        if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
+        if velocity != 0.0 { self.scroll_cancels_press(id); }
     }
 
     pub fn has_pending_input(&self) -> bool {

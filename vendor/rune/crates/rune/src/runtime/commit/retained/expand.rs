@@ -75,16 +75,16 @@ impl Measurement<'_> {
         // re-expands this container or pushes a duplicate child. `Built::placeholder` and
         // `expand_memo` already cloned cached memo elements before reaching here, so `MemoCache`
         // keeps its original descriptor intact for future warm hits.
-        if let Some(spec) = el.cold.get_mut_if_some().and_then(|c| c.retained.take()) {
+        if let Some(spec) = el.cold.rare_get_mut_if_some().and_then(|r| r.retained.take()) {
             let had_static_children = !el.children.is_empty();
             let had_on_path = el.cold.get().is_some_and(|c| c.on_path.is_some());
             let mut sub_cx = self.fresh_cx();
             sub_cx.zoom = cx_out.zoom;
             sub_cx.reduced_motion = cx_out.reduced_motion;
             sub_cx.time_scale = cx_out.time_scale;
-            sub_cx.defaults = cx_out.defaults.clone();
+            sub_cx.defaults.clone_from(&cx_out.defaults);
             sub_cx.titlebar = cx_out.titlebar;
-            sub_cx.provided = spec.provided.clone();
+            sub_cx.provided.clone_from(&spec.provided);
 
             let state = self.app.states_ref();
             let cues = self.keyboard_cues;

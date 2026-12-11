@@ -383,7 +383,8 @@ names, so point it at a disposable one.
   headless Wayland display.
 - `wayland-input-purpose-private.py`: the `zwp_text_input_v3` content type a
   terminal advertises (#219) on private headless sway with fcitx5 and `tools/vptr`:
-  terminal at the prompt, normal in the find field, terminal again after Escape.
+  terminal at the prompt, normal in the find field, terminal again after Escape,
+  with no disable or re-enable between those idle focus changes.
 - `readme-gallery.py`: regenerates the README hero and Settings gallery on private
   X11 with real fonts and a fictional workspace. See
   [capture provenance and rerun steps](readme-captures.md).
@@ -403,13 +404,16 @@ Five dependencies are vendored with small, documented patches and wired in
 through `[patch]` in [`Cargo.toml`](../Cargo.toml):
 
 - [`vendor/rune/`](../vendor/rune/README.md): just the `rune` crate from
-  `anomalyco/rune` at `2b7af1de6c9804efe8a00f9c867bb2e43aa84490` (MIT).
-  Upstream chooses Mailbox for frame-callback-paced Wayland surfaces. Rex keeps
+  `anomalyco/rune` at `9eb34a72b9e9b841d81deb2b2325ed2500dd73d5` (MIT).
+  Upstream prefers Mailbox for frame-callback-paced Wayland surfaces at the
+  default latency and FIFO when frame latency is explicitly 1. Rex keeps
   its top-level presentation override, `Tx::system_dark`, GSettings bus handling,
   3 pt native titlebar drag threshold and a read-only `Runtime::ime_purpose` for
   its tests. The other Rune crates and four of the five upstream registry
   patches use the same revision. `sctk-adwaita` is left out because Rex keeps
-  Rune's `wayland-csd-frame` feature off.
+  Rune's `wayland-csd-frame` feature off. Rex uses an external player for
+  activity sounds, so Rune's media features are off and `rune-media` is not
+  linked.
 - [`vendor/rune-accesskit-atspi-common/`](../vendor/rune-accesskit-atspi-common/REX-RUNE.md):
   Rune's internal AT-SPI adapter crate at the same revision (MIT OR
   Apache-2.0), plus a re-filter of a scroll view's rows when it scrolls, so

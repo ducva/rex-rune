@@ -1,7 +1,7 @@
 # Vendored rune-accesskit-atspi-common
 
 This is anomalyco/rune's `vendor/accesskit_atspi_common` at
-`2b7af1de6c9804efe8a00f9c867bb2e43aa84490`: AccessKit 0.21.1 (MIT OR
+`9eb34a72b9e9b841d81deb2b2325ed2500dd73d5`: AccessKit 0.21.1 (MIT OR
 Apache-2.0, with code derived from Chromium under `LICENSE.chromium`) plus
 Rune's `vendor/accesskit_atspi_common.patch`. Upstream
 [#4613](https://github.com/anomalyco/rune/pull/4613) renamed the package to
@@ -77,10 +77,16 @@ client to publish its tree again.
 
 ## Removing the patch
 
-At `2b7af1de` all five tests fail after applying just their test hunks to
-Rune's adapter; its other 18 tests pass. The same 23 tests pass with the
-Rex change. Once all five pass against Rune's unmodified adapter, remove
-this directory and the `rune-accesskit-atspi-common` git-source override
+At `9eb34a72`, [Rune #6039](https://github.com/anomalyco/rune/pull/6039)
+adds spelling attribute runs and two tests but leaves `src/adapter.rs`
+unchanged. One new upstream test needs `collect::<Vec<_>>()` to compile
+against `Node::set_character_positions`'s `impl Into<Vec<f32>>` parameter.
+Keep that test-only fix until the upstream test names its collection type.
+With that fix and just the five #271 test hunks, all five fail on Rune's
+adapter and the 20 upstream tests pass. All 25 pass with Rex's clipping fix.
+Once all five pass against Rune's
+unmodified adapter, remove this directory and the
+`rune-accesskit-atspi-common` git-source override
 from the root `Cargo.toml`. Until then, refresh this copy from Rune's
 `vendor/accesskit_atspi_common` and reapply the fix and tests. Its
 standalone `Cargo.lock` must name the renamed package for `--locked`.

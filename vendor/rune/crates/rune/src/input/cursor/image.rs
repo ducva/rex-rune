@@ -133,7 +133,7 @@ impl<T: Clone> ImageCursors<T> {
         let (cursor, bytes) = match made {
             Ok((cursor, bytes)) => (Some(cursor), bytes),
             Err(problem) => {
-                eprintln!("rune: cursor image ({} bytes) shows the arrow instead: {problem}", image.bytes().len());
+                refused(image.bytes().len(), &problem);
                 (None, 0)
             }
         };
@@ -146,6 +146,21 @@ impl<T: Clone> ImageCursors<T> {
         }
         cursor
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn refused(len: usize, problem: &str) {
+    let msg = format!("cursor image ({len} bytes) shows the arrow instead: {problem}");
+    eprintln!("rune: {msg}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Image,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ImageCursorRejected,
+        None,
+        &msg,
+    );
 }
 
 #[cfg(test)]

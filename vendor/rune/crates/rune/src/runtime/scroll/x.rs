@@ -492,16 +492,16 @@ impl RuntimeCore {
             if moved {
                 st.x.motion = XMotion::Wheel(curve);
                 st.moved();
-                if track_hand {
-                    st.hand_moved(now);
-                }
             } else if easing {
                 st.x.motion = XMotion::Rest;
+            }
+            if moved && track_hand {
+                self.note_hand_scroll_step(id, now);
             }
             self.wheel_input_begins();
             if moved {
                 log_event!(self, "wheel-x-notch {dx:.1}");
-                self.pointer.scroll_cancels_press(&self.tree, id);
+                self.scroll_cancels_press(id);
             }
             return;
         }
@@ -516,9 +516,9 @@ impl RuntimeCore {
             } else {
                 crate::ScrollSource::Direct
             });
-            if track_hand {
-                st.hand_moved(now);
-            }
+        }
+        if moved && track_hand {
+            self.note_hand_scroll_step(id, now);
         }
         self.note_wheel_direct_snap(id, true, before, delta, phased);
         self.wheel_input_begins();
@@ -531,7 +531,7 @@ impl RuntimeCore {
             });
         log_event!(self, "wheel-x {dx:.1}");
         if moved {
-            self.pointer.scroll_cancels_press(&self.tree, id);
+            self.scroll_cancels_press(id);
         }
         if self.paint.has_active_retained_layers() {
             let _ = self.route_wheel_to_retained_pose(
@@ -566,16 +566,13 @@ impl RuntimeCore {
             {
                 st.x.motion = XMotion::Momentum(v);
             }
-            let (now, track_hand) = (self.now_clock(), self.tracks_hand_scroll_hover());
-            if vx != 0.0
-                && track_hand
-                && let Some(st) = self.scroll.scrolls.get_mut(&id)
-            {
-                st.hand_moved(now);
+            if vx != 0.0 && self.tracks_hand_scroll_hover() {
+                let now = self.now_clock();
+                self.note_hand_scroll_step(id, now);
             }
             log_event!(self, "fling-x {vx:.0}");
             if vx != 0.0 {
-                self.pointer.scroll_cancels_press(&self.tree, id);
+                self.scroll_cancels_press(id);
             }
         }
     }
