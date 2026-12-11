@@ -104,7 +104,7 @@ pub(super) fn has_tab_track(s: &Workspace) -> bool {
 
 /// The minimum widths of the children actually mounted, in layout points. Both
 /// bars reserve the drag area, including when a desktop supplies no controls.
-fn over(s: &Workspace, split: bool) -> f32 {
+fn over(s: &Workspace, split: bool, files: bool) -> f32 {
     let buttons = !s.settings.interface.hide_toolbar_buttons;
     let unified = s.unified_title;
     let sequence = has_sequence(s);
@@ -126,6 +126,7 @@ fn over(s: &Workspace, split: bool) -> f32 {
         // Keep a visible, clickable part of the strip between the arrows.
         _ => Some(TAB_TRACK_ARROWS + 16.),
     };
+    let right_buttons = 3. + if split { 1. } else { 0. } + if files { 1. } else { 0. };
     let parts = [
         buttons.then_some(28.),
         buttons.then_some(IDENTITY_MIN),
@@ -143,11 +144,10 @@ fn over(s: &Workspace, split: bool) -> f32 {
         Some(DRAG_SPACE),
         (split && (unified || !buttons)).then_some(if unified { 28. } else { 34. }),
         buttons.then_some(if unified {
-            28. * 3. + GAP * 2.
-        } else if split {
-            136.
+            let n = 3. + if files { 1. } else { 0. };
+            28. * n + GAP * (n - 1.)
         } else {
-            102.
+            right_buttons * 34.
         }),
         divider.then_some(7.),
         merged.then_some(super::pane_header::action_width(4)),
@@ -166,12 +166,21 @@ fn over(s: &Workspace, split: bool) -> f32 {
 /// Split workspace yields to the other buttons and live status chips.
 pub(super) fn split_fits(s: &Workspace) -> bool {
     s.multi_server_enabled()
-        && over(s, true)
+        && over(s, true, false)
             <= if s.settings.interface.hide_toolbar_buttons {
                 0.
             } else {
                 IDENTITY_MIN - IDENTITY_SQUEEZED
             }
+}
+
+/// The Files sidebar button is drawn above the 640 pt minimum bar width when the bar has room
+/// without squeezing window controls or live chips; on the narrowest windows it stays reachable
+/// from Commands and its shortcut.
+pub(super) fn files_fits(s: &Workspace) -> bool {
+    !s.settings.interface.hide_toolbar_buttons
+        && s.bar_room() > SMALLEST_BAR
+        && over(s, split_fits(s), true) <= 0.
 }
 
 pub(super) struct Budget {
@@ -186,7 +195,7 @@ pub(super) struct Budget {
 }
 
 pub(super) fn shortfall(s: &Workspace) -> Budget {
-    let mut left = over(s, split_fits(s));
+    let mut left = over(s, split_fits(s), false);
     let mut squeeze = |present: bool, full: f32, floor: f32| {
         let give = if present { left.min(full - floor) } else { 0. };
         left -= give;
@@ -949,6 +958,21 @@ pub fn toolbar(s: &Workspace) -> El {
             let mut end = row().center_y().children(end_split);
             if show_buttons {
                 end = end
+                    .children(files_fits(s).then(|| {
+                        bar_button(
+                            "toggle-files-sidebar",
+                            &SIDEBAR_RIGHT,
+                            "Files",
+                            &s.shortcut_help("Toggle files sidebar", "client.files_sidebar.toggle"),
+                            34.,
+                            if s.files_sidebar.is_open() {
+                                ButtonTone::Active
+                            } else {
+                                ButtonTone::Plain
+                            },
+                            |s, tx| s.perform(Intent::FilesSidebar, tx),
+                        )
+                    }))
                     .child(bar_button(
                         "commands",
                         &COMMAND,
