@@ -220,7 +220,10 @@ pub(super) fn env_allows_trim(value: Option<&str>) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    !(trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no"))
 }
 
 /// Whether trimming is currently allowed by both the builder flag and `RUNE_MALLOC_TRIM`.
@@ -578,10 +581,9 @@ mod glibc {
                 HeapSample { arena_used: info.uordblks, mmap_used: info.hblkhd }
             };
             probe_glibc_tiers(sizes, usize::MAX, &sample, &alloc_fn, &dealloc_fn, &on_retry)
-        } else if let Some(info1) = {
+        } else {
             // SAFETY: `mallinfo` matches glibc `<malloc.h>` ABI.
-            unsafe { dlsym_default::<MallinfoFn>(c"mallinfo") }
-        } {
+            let info1 = unsafe { dlsym_default::<MallinfoFn>(c"mallinfo") }?;
             let sample = || {
                 // SAFETY: `mallinfo` takes no arguments and returns by value.
                 let info = unsafe { info1() };
@@ -591,8 +593,6 @@ mod glibc {
                 }
             };
             probe_glibc_tiers(sizes, u32::MAX as usize, &sample, &alloc_fn, &dealloc_fn, &on_retry)
-        } else {
-            return None;
         };
         Some((outcome, trim_fn))
     }

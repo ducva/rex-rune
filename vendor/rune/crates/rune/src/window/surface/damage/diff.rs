@@ -6,10 +6,11 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::render::{INSTANCE_WORDS, Instance, Kind};
 
+use super::trim::{FAST_BLOCK, same_block, trim_common_edges};
 use super::{Area, MANY, MOST, RECTS, SCRATCH_MIN_CAP, SCRATCH_SHRINK_FRAMES};
 
-/// Block size for vectorized equal-chunk skipping on the same-length fast path (`64 * 128 B = 8 KiB`).
-const FAST_BLOCK: usize = 64;
+#[path = "primitive_clusters.rs"]
+mod primitive_clusters;
 /// Maximum mismatched indices handled on the zero-HashMap same-length fast path before delegating
 /// to the general streaming multiset diff (`< MANY` so the exact `MANY` boundary and `> MANY`
 /// shifted/disjoint slices keep using the streaming multiset path).
@@ -45,20 +46,6 @@ fn hash(i: &Instance) -> u64 {
     bytemuck::cast_ref::<Instance, [u32; INSTANCE_WORDS]>(i)
         .iter()
         .fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ u64::from(*w)).wrapping_mul(0x0100_0000_01b3))
-}
-
-/// Whether two equally long instance slices hold the same bytes. Folds XORs per word so the loop
-/// auto-vectorizes across instances instead of branching per element.
-#[inline]
-fn same_block(a: &[Instance], b: &[Instance]) -> bool {
-    let words = |l| bytemuck::cast_slice::<Instance, [u32; INSTANCE_WORDS]>(l);
-    let mut acc = [0u32; INSTANCE_WORDS];
-    for (x, y) in words(a).iter().zip(words(b)) {
-        for j in 0..INSTANCE_WORDS {
-            acc[j] |= x[j] ^ y[j];
-        }
-    }
-    acc == [0; INSTANCE_WORDS]
 }
 
 /// Reusable scratch buffers kept by `Damage` and `PresentDamage` across frames.
@@ -141,8 +128,10 @@ pub(super) fn changed_with_occlude(
     size: (u32, u32),
     s: &mut Scratch,
     allow_suffix_occlude: bool,
+    skip_prefix: usize,
 ) -> (Area, bool) {
-    let (area, raw_unchanged, used) = changed_inner(old_full, new_full, size, s, true, allow_suffix_occlude);
+    let (area, raw_unchanged, used) =
+        changed_inner(old_full, new_full, size, s, true, allow_suffix_occlude, skip_prefix);
     s.record_usage(used);
     (area, raw_unchanged)
 }
@@ -150,14 +139,26 @@ pub(super) fn changed_with_occlude(
 /// What differs between `old_full` and `new_full`.
 #[cfg(test)]
 pub(super) fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
-    changed_with_occlude(old_full, new_full, size, s, true).0
+    changed_with_occlude(old_full, new_full, size, s, true, 0).0
+}
+
+/// Test-only entry point exercising [`changed_with_occlude`] with an explicit certified `skip_prefix`.
+#[cfg(test)]
+pub(super) fn changed_with_prefix(
+    old_full: &[Instance],
+    new_full: &[Instance],
+    size: (u32, u32),
+    s: &mut Scratch,
+    skip_prefix: usize,
+) -> Area {
+    changed_with_occlude(old_full, new_full, size, s, true, skip_prefix).0
 }
 
 /// Test-only entry point exercising the general streaming multiset diff directly so unit tests
 /// can verify exact parity against the same-length fast path.
 #[cfg(test)]
 pub(super) fn changed_general(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
-    let (area, _, used) = changed_inner(old_full, new_full, size, s, false, true);
+    let (area, _, used) = changed_inner(old_full, new_full, size, s, false, true, 0);
     s.record_usage(used);
     area
 }
@@ -309,6 +310,7 @@ fn narrow_with_suffix(
     super::occlude::subtract_occluders(rects, &s.suffix_occluders, &mut s.sub_scratch)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn changed_inner(
     old_full: &[Instance],
     new_full: &[Instance],
@@ -316,10 +318,9 @@ fn changed_inner(
     s: &mut Scratch,
     allow_fast: bool,
     allow_suffix_occlude: bool,
+    skip_prefix: usize,
 ) -> (Area, bool, usize) {
-    fn bytes(i: &Instance) -> &[u8] { bytemuck::bytes_of(i) }
-    let start = old_full.iter().zip(new_full).take_while(|(a, b)| bytes(a) == bytes(b)).count();
-    let end = old_full[start..].iter().rev().zip(new_full[start..].iter().rev()).take_while(|(a, b)| bytes(a) == bytes(b)).count();
+    let (start, end) = trim_common_edges(old_full, new_full, skip_prefix);
     let (old, new) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
     if old.is_empty() && new.is_empty() {
         return (Area::Rects(Vec::new()), true, 0);
@@ -560,6 +561,15 @@ fn middle_union_with_occlude(
         max_area: MOST * (u64::from(size.0) * u64::from(size.1)) as f32,
         check_max: s.suffix_occluders.is_empty(),
     };
+    if fallback == Area::Many && prefix_clip.is_none() {
+        let (old_mid, new_mid) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
+        match primitive_clusters::try_cluster_middle(old_mid, new_mid, size, ctx.max_area, &s.suffix_occluders, &mut s.sub_scratch) {
+            primitive_clusters::ClusterOutcome::Clustered(rects) => return Area::Rects(rects),
+            primitive_clusters::ClusterOutcome::Many => return fallback,
+            primitive_clusters::ClusterOutcome::Unsafe => return Area::All,
+            primitive_clusters::ClusterOutcome::Fallback => {}
+        }
+    }
     let mut acc = None;
     let old_tail = match accumulate_slice_union(old_full, start, old_full.len() - end, ctx, &mut s.clip_stack, &mut acc) {
         MiddleStep::Done(t) => t, MiddleStep::Most => return fallback, MiddleStep::Unsafe => return Area::All,
@@ -756,7 +766,7 @@ pub(super) fn add(rects: &mut Vec<[u32; 4]>, r: [u32; 4]) {
 
 /// Whether two rectangles overlap or lie within 16 pixels of each other.
 fn near(a: [u32; 4], b: [u32; 4]) -> bool {
-    a[0] <= b[2] + 16 && b[0] <= a[2] + 16 && a[1] <= b[3] + 16 && b[1] <= a[3] + 16
+    a[0] <= b[2].saturating_add(16) && b[0] <= a[2].saturating_add(16) && a[1] <= b[3].saturating_add(16) && b[1] <= a[3].saturating_add(16)
 }
 
 pub(super) fn join(a: [u32; 4], b: [u32; 4]) -> [u32; 4] { [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] }
@@ -775,7 +785,7 @@ pub(super) fn bounds(i: &Instance, size: (u32, u32)) -> Option<[u32; 4]> {
 }
 
 /// Like [`bounds`], returning `None` when the clip or quad contains `NaN`.
-fn checked_bounds(i: &Instance, size: (u32, u32)) -> Option<Option<[u32; 4]>> {
+pub(super) fn checked_bounds(i: &Instance, size: (u32, u32)) -> Option<Option<[u32; 4]>> {
     if i.clip.iter().any(|v| v.is_nan()) { return None; }
     let Some((x0, y0, x1, y1)) = i.damage_quad_bounds() else { return Some(None); };
     if [x0, y0, x1, y1].iter().any(|v| v.is_nan()) { return None; }

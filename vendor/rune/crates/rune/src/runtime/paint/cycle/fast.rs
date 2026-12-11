@@ -35,7 +35,7 @@ pub(super) struct OpenTrackLayer {
     pub(super) pinh_paint_opacity: f32,
     pub(super) pinh_opacity: f32,
     pub(super) painted_v: f32,
-    pub(super) counts: [usize; 10],
+    pub(super) counts: [usize; 12],
     pub(super) rect: [f32; 4],
     pub(super) disqualified: bool,
 }
@@ -67,6 +67,7 @@ pub(super) struct OpacityTrackSlot {
     pub(super) kind: SlotKind,
     descendants: Vec<(usize, f32, f32, bool)>,
     invalidated_keep: bool,
+    has_rewind_target: bool,
 }
 
 pub(super) struct OpacityPlan {
@@ -251,9 +252,10 @@ impl paint_state::PaintState {
         let c = &self.keep.cycles;
         let now_counts = [
             c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(),
+            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.backdrop_filters.len(),
         ];
         if ot.disqualified || now_counts != ot.counts { return; }
+        let mut has_rewind_target = nodes[ot.node].key.is_some() || nodes[ot.node].trace_name.is_some();
         let mut descendants = Vec::with_capacity(ot.end.saturating_sub(ot.node + 1));
         for (j, m) in nodes.iter().enumerate().take(ot.end).skip(ot.node + 1) {
             if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
@@ -269,6 +271,7 @@ impl paint_state::PaintState {
             let op_scale = inh.opacity / ot.painted_v;
             let hit_scale = if inh.hit_opacity == inh.opacity { op_scale } else { inh.hit_opacity / ot.painted_v };
             if !op_scale.is_finite() || !hit_scale.is_finite() { return; }
+            has_rewind_target |= m.key.is_some() || m.trace_name.is_some();
             descendants.push((j, op_scale, hit_scale, !inh.anchor_hidden() && inh.opacity > 0.001));
         }
         let (kind, from_folded_layer) = if folded {
@@ -299,7 +302,7 @@ impl paint_state::PaintState {
             pinh_opacity: ot.pinh_opacity, hairline_alpha: 1.0, fold_scale: 1.0,
             from_folded_layer, must_stay_isolated: ot.layer_opacity >= 1.0,
             o_side_lock: None, leaf_alpha: None, hit_scale, scales_paint_opacity: false,
-            kind, descendants, invalidated_keep: false,
+            kind, descendants, invalidated_keep: false, has_rewind_target,
         });
     }
 }
@@ -347,7 +350,7 @@ impl RuntimeCore {
         let c = &self.paint.keep.cycles;
         let counts = [
             c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(),
+            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(), self.paint.backdrop_filters.len(),
         ];
         self.paint.keep.cycles.open_track = Some(OpenTrackLayer {
             node: info.node, node_id: n.id, end, layer_start: info.layer_start, source,
@@ -374,7 +377,7 @@ impl RuntimeCore {
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
             || self.paint.node_animated_icon || self.paint.keep.cycles.icons.len() != info.icon_start
             || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 || n.vis.slant != 0.0 || n.vis.has_layer_affine() || presented_rotate_y(&self.scene, n) != 0.0
-            || !n.vis.shadows.is_empty() || n.vis.outline.is_some() || n.vis.has_shape()
+            || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id) || n.vis.outline.is_some() || n.vis.has_shape()
             || n.vis.grid.is_some() || n.input.is_some() || node_blocks_cycle(n)
             || n.text_spec().is_some_and(|t| t.positioned().is_some())
         {
@@ -416,12 +419,13 @@ impl RuntimeCore {
         });
         let pinh_opacity = if info.base_own > 0.0 { info.base_opacity / info.base_own } else { return };
         if !pinh_opacity.is_finite() { return; }
+        let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
         self.paint.keep.cycles.track_slots.push(OpacityTrackSlot {
             node: info.node, node_id: n.id, end, source, layer_opacity: 1.0,
             pinh_paint_opacity: info.pinh_paint_opacity, pinh_opacity, hairline_alpha: info.hairline_alpha,
             fold_scale: 1.0, from_folded_layer: false, must_stay_isolated: false,
             o_side_lock, leaf_alpha, hit_scale: pinh_opacity, scales_paint_opacity: true,
-            kind, descendants: Vec::new(), invalidated_keep: false,
+            kind, descendants: Vec::new(), invalidated_keep: false, has_rewind_target,
         });
     }
 
@@ -449,7 +453,7 @@ impl RuntimeCore {
         if self.scene.store().has_pending_sets() { return Err("motion: a track"); }
         if running || has_track_src {
             let slots = &self.paint.keep.cycles.track_slots;
-            if self.motion.rewind().is_some() || self.frame.live_size_springs
+            if self.frame.live_size_springs
                 || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty() || slots.is_empty()
             {
                 return Err("motion: a track");
@@ -472,7 +476,6 @@ impl RuntimeCore {
             // direct `Live::set`, `LiveText`, etc.): refuse whenever the shared atomic is set.
             if self.frame.live.waker().visible_pending()
                 || !self.frame.live.dirty()
-                || self.motion.rewind().is_some()
                 || self.tree.has_live_pixels
                 || self.tree.has_pixel_aspect
                 || self.frame.live_size_springs
@@ -531,6 +534,17 @@ impl RuntimeCore {
                     if lists.on_visible.iter().any(|&oi| oi >= s.node && oi < s.end) {
                         return Err(if s.source == OpacitySource::LiveTween { "a live value" } else { "motion: a track" });
                     }
+                }
+            }
+        }
+        if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty())
+            && let Some(rewind) = self.motion.rewind()
+            && !rewind.is_paused()
+        {
+            let slots = &self.paint.keep.cycles.track_slots;
+            for &(idx, _) in plan.track_updates.iter().chain(&plan.live_updates) {
+                if slots[idx].has_rewind_target {
+                    return Err("rewind: keyed opacity");
                 }
             }
         }

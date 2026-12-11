@@ -9,17 +9,17 @@ use std::sync::Arc;
 use rune_motion::{Spring, Vec2};
 use rune_paint::{Instance, Kind, NO_CLIP};
 
+use super::FrameStatus;
+use super::PresentRect;
+use super::PresenterFeedback;
+use super::{CompositingMode, FallbackReason, LayerTraits, RetainedLayerId};
+use super::{HitOutcome, HitQuery};
+use super::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
+use crate::{Color, Cx, El, Env, Phase, PresentedOutcome, Runtime, el, text};
 use rune_present::composite::{
     CompositeShifts, append_sampled_layer_instances, composite_presented_instances,
     normalize_outer_clip,
 };
-use super::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
-use super::PresenterFeedback;
-use super::FrameStatus;
-use super::PresentRect;
-use super::{HitOutcome, HitQuery};
-use super::{CompositingMode, FallbackReason, LayerTraits, RetainedLayerId};
-use crate::{Color, Cx, El, Env, Phase, PresentedOutcome, Runtime, el, text};
 
 const BG: Color = Color {
     r: 0.05,
@@ -61,11 +61,11 @@ fn click_at<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
 
 #[test]
 fn struct_sizes_stay_pinned() {
-    assert_eq!(core::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+    assert_eq!(core::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert_eq!(
         core::mem::size_of::<crate::runtime::Node>(),
-        192,
-        "Node must remain 192 bytes"
+        144,
+        "Node must remain 144 bytes"
     );
 }
 
@@ -215,13 +215,14 @@ fn retained_layer_composites_translation_snapping_clip_and_isolated_group_opacit
         base_clip: PresentRect::new(0.0, 0.0, 400.0, 200.0),
         base_scroll_offset: Vec2::ZERO,
         dpi_scale: 1.0,
-        instances: Arc::from([sample_inst]),
+        instances: Arc::new(vec![sample_inst]),
         marks: None,
         z_slot: 1,
         surface_slot: 0,
         hit_slot: 0,
         wheel_slot: 0,
         help_slot: 0,
+        drop_slot: 0,
         overlay_slot: 0,
         overlay_occluders: Vec::new(),
         occluders_overflowed: false,
@@ -230,6 +231,9 @@ fn retained_layer_composites_translation_snapping_clip_and_isolated_group_opacit
         help_targets: Vec::new(),
         overlay_local_rects: Vec::new(),
         glyph_pages_mask: 0,
+        painted_coverage: super::PaintedCoverage::default(),
+        virtual_window: None,
+        scroll_chrome: None,
         content_hash: 1,
     };
     let mut shifts = CompositeShifts::default();

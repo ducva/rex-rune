@@ -85,8 +85,8 @@ pub(crate) struct TextInputState {
     /// Linux's primary selection (`runtime/input/primary_selection.rs`).
     #[cfg(any(target_os = "linux", test))]
     pub(crate) primary: primary_selection::PrimarySelection,
-    // Outer None: no read; inner None: app-level paste rather than a focused editor.
-    pub(crate) paste_request: Option<Option<String>>,
+    /// Bounded FIFO paste queue and keystroke ordering barrier (`runtime/input/paste.rs`).
+    pub(crate) paste_queue: crate::runtime::input::paste::PasteQueue,
     /// `Tx::read_clipboard` reads for the shell to start, by id.
     pub(crate) read_requests: Vec<u64>,
     /// `Tx::clipboard_formats` requests for the shell to start, by id.
@@ -113,6 +113,11 @@ pub(crate) struct TextInputState {
     pub(in crate::runtime) pill_copy: Option<(zeroize::Zeroizing<String>, Vec<(std::ops::Range<usize>, String)>)>,
     pub(in crate::runtime) next_clipboard_read: u64,
     pub(crate) clear_secret_request: bool,
+    /// Per-runtime kill buffer populated by platform line/word kill commands (`Ctrl+K`, `Ctrl+W`,
+    /// `Option+D`, `deleteToEndOfLine:`, etc.) and inserted by `yank:` (`Ctrl+Y`). Yanking into a
+    /// secure field inserts the buffer (matching paste), while deletions in a secure field never
+    /// record into it; zeroized on drop.
+    pub(in crate::runtime) kill_buffer: zeroize::Zeroizing<String>,
     /// `Runtime::use_clipboard`: a test clipboard that replaces the OS one.
     clipboard: Option<crate::clipboard::MemoryClipboard>,
 }
@@ -152,7 +157,7 @@ impl TextInputState {
             spell_watch: None,
             #[cfg(any(target_os = "linux", test))]
             primary: Default::default(),
-            paste_request: None,
+            paste_queue: crate::runtime::input::paste::PasteQueue::default(),
             read_requests: Vec::new(),
             format_list_requests: Vec::new(),
             format_read_requests: Vec::new(),
@@ -166,6 +171,7 @@ impl TextInputState {
             pill_copy: None,
             next_clipboard_read: 0,
             clear_secret_request: false,
+            kill_buffer: zeroize::Zeroizing::new(String::new()),
             clipboard: None,
         }
     }
@@ -321,11 +327,12 @@ impl RuntimeCore {
         let n = &nodes[i];
         let layout = laid.view();
         let s = self.env.scale;
-        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
+        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
         let y = t[1] + self.stack_row_dy(nodes, i);
         let tw = text_width(layout.full_width()) / s;
-        let (x0, x1) = (t[0] + n.inset[0], t[2] - n.inset[2]);
-        let (y0, y1) = (y + n.inset[1], y + (t[3] - t[1]) - n.inset[3]);
+        let ins = self.tree.tables.node_inset(n);
+        let (x0, x1) = (t[0] + ins[0], t[2] - ins[2]);
+        let (y0, y1) = (y + ins[1], y + (t[3] - t[1]) - ins[3]);
         let mut x = text_x(spec, x0, x1, tw, layout.flow());
         if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
             let prev = self.edit.single_line_scroll(&n.path);
@@ -353,10 +360,11 @@ impl RuntimeCore {
                 // its input method area and screen-reader runs are: the layout box leaves those
                 // out, and put the caret above the drawn line. The layout box before a first paint.
                 if let Some(r) = self.paint.drawn.get(i).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0) {
+                    let r = self.offset_xywh_for_presented(i, r);
                     let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
                     return Some([r[0] + lx * z, r[1] + y * z, width_pt, h * z]);
                 }
-                let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
+                let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
                 return Some([t[0] + lx, t[1] + self.stack_row_dy(nodes, i) + y, width_pt, h]);
             }
             let (spec, laid) = (n.text()?, n.text_layout()?);
@@ -419,16 +427,37 @@ impl RuntimeCore {
                 let margin = f64::from(self.tree.nodes[v].scroll_edges.margin);
                 let delta = scroll_edge::reveal(0.0, at, len, view, margin);
                 if delta == 0.0 { continue; }
+                let id = self.tree.nodes[v].id;
                 let stick = self.tree.nodes[v].scroll.is_some_and(|s| s.stick_bottom);
-                let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[v].id) else { continue };
+                let Some((cur, max, raw, rtl)) = self.scroll.scrolls.get(&id).map(|st| {
+                    if horizontal {
+                        let raw = (st.x.offset + st.x.toward(-delta)).clamp(0.0, st.x.max);
+                        (st.x.offset, st.x.max, raw, st.x.flow == crate::el::Flow::Rtl)
+                    } else {
+                        let raw = (st.offset + delta).clamp(0.0, st.max);
+                        (st.offset, st.max, raw, false)
+                    }
+                }) else { continue };
+                let target = if (raw - cur).abs() > 1e-6 {
+                    let eff_margin = margin.min(((view - len) / 2.0).max(0.0));
+                    let (vis_lo, vis_hi) = if horizontal && rtl {
+                        (cur - at + eff_margin, cur + view - at - len - eff_margin)
+                    } else {
+                        (cur + at + len + eff_margin - view, cur + at - eff_margin)
+                    };
+                    self.snap_reveal_target(v, horizontal, raw, (vis_lo, vis_hi), max)
+                } else {
+                    cur
+                };
+                let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                 let moved = if horizontal {
                     let before = st.x.offset;
-                    st.x.offset = (st.x.offset + st.x.toward(-delta)).clamp(0.0, st.x.max);
+                    st.x.offset = target;
                     st.x.motion = XMotion::Rest;
                     (st.x.offset - before).abs() > 1e-6
                 } else {
                     let before = st.offset;
-                    st.offset = (st.offset + delta).clamp(0.0, st.max);
+                    st.offset = target;
                     st.land(stick);
                     let m = (st.offset - before).abs() > 1e-6;
                     scrolled |= m;
@@ -447,7 +476,7 @@ impl RuntimeCore {
     /// Updates the visible vertical band of the host's visual viewport in window points (or `None`
     /// when the full layout viewport is visible) so `follow_caret` and scroll reveals keep targets
     /// clear of an on-screen keyboard without resizing the layout viewport.
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(test)]
     pub(crate) fn set_visual_viewport_y(&mut self, band: Option<(f32, f32)>) {
         if self.host.visual_viewport_y != band {
             self.host.visual_viewport_y = band;
@@ -507,7 +536,7 @@ impl RuntimeCore {
     pub(crate) fn take_clipboard_requests(&mut self) -> PendingClipboardRequests {
         PendingClipboardRequests {
             clear_secret: std::mem::take(&mut self.edit.clear_secret_request),
-            paste: self.edit.paste_request.take(),
+            pastes: self.edit.paste_queue.take_outbound(),
             reads: std::mem::take(&mut self.edit.read_requests),
             format_lists: std::mem::take(&mut self.edit.format_list_requests),
             format_reads: std::mem::take(&mut self.edit.format_read_requests),
@@ -532,7 +561,7 @@ impl RuntimeCore {
 /// Pending clipboard clear and read requests drained by a clipboard backend in one step.
 pub(crate) struct PendingClipboardRequests {
     pub(crate) clear_secret: bool,
-    pub(crate) paste: Option<Option<String>>,
+    pub(crate) pastes: Vec<crate::runtime::input::paste::PasteRequest>,
     pub(crate) reads: Vec<u64>,
     pub(crate) format_lists: Vec<u64>,
     pub(crate) format_reads: Vec<(u64, String)>,

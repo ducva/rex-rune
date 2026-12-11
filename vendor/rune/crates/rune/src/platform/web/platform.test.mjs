@@ -991,7 +991,7 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
         assert.equal(props.get('display'), 'block');
         assert.equal(props.get('width'), '100%');
         assert.equal(props.get('height'), '560px');
-        assert.equal(props.get('touch-action'), 'none');
+        assert.equal(props.get('touch-action'), 'pinch-zoom');
         assert.equal(props.get('outline'), 'none');
         assert.equal(props.get('user-select'), 'none');
         assert.equal(props.get('-webkit-user-select'), 'none');
@@ -1086,7 +1086,7 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
     {
         const fit = makeInlineCanvas({ parentWidth: 478 });
         platform.styleInlineCanvas(fit.canvas, 560, true);
-        assert.equal(fit.props.get('touch-action'), 'pan-y');
+        assert.equal(fit.props.get('touch-action'), 'pan-y pinch-zoom');
         assert.equal(fit.props.has('height'), false);
 
         for (const bad of [0, -10, Number.NaN]) {
@@ -1617,6 +1617,7 @@ test('printPdf, printHtml, and printRgbaPages mount hidden iframe, invoke print,
         assert.equal(pagesOk, true);
         assert.equal(createdIframes.length, 3);
         const pagesFrame = createdIframes[2];
+        assert.match(pagesFrame.srcdoc, /<html lang="en">/);
         assert.match(pagesFrame.srcdoc, /<title>Pages<\/title>/);
         assert.equal((pagesFrame.srcdoc.match(/class="rune-print-page"/g) || []).length, 2);
         pagesFrame.fireLoad();
@@ -1723,4 +1724,268 @@ test('objectUrl and writeClipboard copy SharedArrayBuffer-backed views before co
         if (origCIDesc) Object.defineProperty(globalThis, 'ClipboardItem', origCIDesc);
         else delete globalThis.ClipboardItem;
     }
+});
+
+test('fetchBytes enforces Content-Length preflight, streaming byte cap, timeout, external abort, and normal streaming', async () => {
+    assert.equal(platform.DEFAULT_MAX_FETCH_BYTES, 64 * 1024 * 1024);
+    assert.equal(platform.DEFAULT_FETCH_TIMEOUT_MS, 30_000);
+
+    const origFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const makeStreamResp = ({ ok = true, status = 200, headers = {}, chunks = [], stallAfter = -1 } = {}) => {
+        const headerMap = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
+        let getReaderCalls = 0;
+        let bodyCancelCalls = 0;
+        let readerCancelCalls = 0;
+        let pulledChunks = 0;
+        let lockReleased = false;
+        const body = {
+            async cancel() { bodyCancelCalls += 1; },
+            getReader() {
+                getReaderCalls += 1;
+                let i = 0;
+                let cancelled = false;
+                return {
+                    async read() {
+                        if (cancelled) return { done: true, value: undefined };
+                        if (stallAfter >= 0 && i === stallAfter) return new Promise(() => {});
+                        if (i >= chunks.length) return { done: true, value: undefined };
+                        const value = chunks[i++];
+                        pulledChunks += 1;
+                        return { done: false, value };
+                    },
+                    async cancel() { cancelled = true; readerCancelCalls += 1; },
+                    releaseLock() { lockReleased = true; },
+                };
+            },
+        };
+        return {
+            response: {
+                ok,
+                status,
+                headers: { get: (n) => headerMap.get(n.toLowerCase()) ?? null },
+                body,
+                async arrayBuffer() { throw new Error('arrayBuffer must not be called when body stream exists'); },
+            },
+            stats: () => ({ getReaderCalls, bodyCancelCalls, readerCancelCalls, pulledChunks, lockReleased }),
+        };
+    };
+
+    try {
+        Object.defineProperty(globalThis, 'document', {
+            value: { baseURI: 'https://example.test/app/' },
+            configurable: true,
+            writable: true,
+        });
+
+        // 1. Clean multi-chunk normal fetch.
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async () => makeStreamResp({
+                headers: { 'content-length': '6' },
+                chunks: [new Uint8Array([10, 20]), new Uint8Array([30, 40, 50, 60])],
+            }).response,
+            configurable: true,
+            writable: true,
+        });
+        const okBytes = await platform.fetchBytes('fonts/ui.woff2', 6, 5000);
+        assert.deepEqual([...okBytes], [10, 20, 30, 40, 50, 60]);
+
+        // 2. Content-Length preflight rejection before reading body.
+        let clSignal = null;
+        const clMock = makeStreamResp({
+            headers: { 'content-length': '100' },
+            chunks: [new Uint8Array(100)],
+        });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async (_url, init) => { clSignal = init?.signal; return clMock.response; },
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/huge.woff2', 32, 5000),
+            (err) => err.runeLimit === true && /32 bytes/.test(err.message),
+        );
+        assert.equal(clMock.stats().getReaderCalls, 0);
+        assert.equal(clMock.stats().bodyCancelCalls, 1);
+        assert.equal(clSignal.aborted, true);
+
+        // 3. Chunked stream without Content-Length exceeding byte cap mid-stream.
+        let streamSignal = null;
+        const chunkMock = makeStreamResp({
+            chunks: [new Uint8Array(5), new Uint8Array(5), new Uint8Array(5), new Uint8Array(5)],
+        });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async (_url, init) => { streamSignal = init?.signal; return chunkMock.response; },
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/chunked.woff2', 12, 5000),
+            (err) => err.runeLimit === true && /12 bytes/.test(err.message),
+        );
+        assert.equal(chunkMock.stats().pulledChunks, 3);
+        assert.equal(chunkMock.stats().readerCancelCalls, 1);
+        assert.equal(chunkMock.stats().lockReleased, true);
+        assert.equal(streamSignal.aborted, true);
+
+        // 4. Timeout aborts stalled stream mid-body.
+        let timeoutSignal = null;
+        const stallMock = makeStreamResp({
+            chunks: [new Uint8Array(2), new Uint8Array(2)],
+            stallAfter: 1,
+        });
+        Object.defineProperty(globalThis, 'fetch', {
+            value: async (_url, init) => { timeoutSignal = init?.signal; return stallMock.response; },
+            configurable: true,
+            writable: true,
+        });
+        await assert.rejects(
+            () => platform.fetchBytes('fonts/stalled.woff2', 1024, 25),
+            (err) => err.name === 'TimeoutError' && /timed out/.test(err.message),
+        );
+        assert.equal(timeoutSignal.aborted, true);
+        assert.ok(stallMock.stats().readerCancelCalls >= 1);
+        assert.equal(stallMock.stats().lockReleased, true);
+
+        // 5. External AbortSignal cancels in-flight fetch.
+        let extSignalSeen = null;
+        const ext = new AbortController();
+        Object.defineProperty(globalThis, 'fetch', {
+            value: (_url, init) => { extSignalSeen = init?.signal; return new Promise(() => {}); },
+            configurable: true,
+            writable: true,
+        });
+        const pending = platform.fetchBytes('fonts/cancelled.woff2', 1024, 5000, ext.signal);
+        ext.abort();
+        await assert.rejects(() => pending, (err) => err.name === 'AbortError');
+        assert.equal(extSignalSeen.aborted, true);
+    } finally {
+        if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
+        else delete globalThis.fetch;
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+    }
+});
+
+test('watchDocumentFonts notifies on external CSS font loads, ignores Rune addFontFace, and disposes cleanly', async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const origFontFaceDesc = Object.getOwnPropertyDescriptor(globalThis, 'FontFace');
+    try {
+        const listeners = new Map();
+        const added = [];
+        let resolveReady;
+        const ready = new Promise((r) => { resolveReady = r; });
+
+        class MockFontFace {
+            constructor(family, source, descriptors) {
+                this.family = family;
+                this.source = source;
+                this.descriptors = descriptors;
+            }
+            load() { return Promise.resolve(this); }
+        }
+
+        const mockFonts = {
+            status: 'loading',
+            ready,
+            add(face) { added.push(face); },
+            addEventListener(type, fn) {
+                const set = listeners.get(type) ?? new Set();
+                set.add(fn);
+                listeners.set(type, set);
+            },
+            removeEventListener(type, fn) {
+                listeners.get(type)?.delete(fn);
+            },
+            emit(type, event) {
+                for (const fn of listeners.get(type) ?? []) fn(event);
+            },
+        };
+
+        Object.defineProperty(globalThis, 'FontFace', {
+            value: MockFontFace,
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'document', {
+            value: { fonts: mockFonts },
+            configurable: true,
+            writable: true,
+        });
+
+        let changes = 0;
+        const dispose = platform.watchDocumentFonts(() => { changes += 1; });
+
+        // Rune's own addFontFace is tracked and must not cause a redraw loop.
+        platform.addFontFace('Geist', new Uint8Array([0x77, 0x4f, 0x46, 0x32]), '400', 'normal');
+        assert.equal(added.length, 1);
+        mockFonts.emit('loadingdone', { fontfaces: [added[0]] });
+        assert.equal(changes, 0);
+
+        // External host-page CSS @font-face completion notifies Rune.
+        const hostFace = new MockFontFace('SiteBrand', new Uint8Array(4), { weight: '400', style: 'normal' });
+        mockFonts.emit('loadingdone', { fontfaces: [hostFace] });
+        assert.equal(changes, 1);
+
+        // Initial in-flight document.fonts.ready completion notifies once.
+        resolveReady();
+        await ready;
+        assert.equal(changes, 2);
+
+        // Dispose detaches the listener cleanly.
+        dispose();
+        mockFonts.emit('loadingdone', { fontfaces: [hostFace] });
+        assert.equal(changes, 2);
+
+        // Missing document.fonts returns a safe no-op disposer.
+        Object.defineProperty(globalThis, 'document', {
+            value: {},
+            configurable: true,
+            writable: true,
+        });
+        const noop = platform.watchDocumentFonts(() => { changes += 1; });
+        assert.equal(typeof noop, 'function');
+        noop();
+        assert.equal(changes, 2);
+    } finally {
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+        if (origFontFaceDesc) Object.defineProperty(globalThis, 'FontFace', origFontFaceDesc);
+        else delete globalThis.FontFace;
+    }
+});
+
+test('viewport propagates 200% root font-size changes on resize, visualViewport, and visibility return at 320px narrow width', async () => {
+    const { doc, win, body, visualViewport, rootStyle } = installDom({ width: 320, height: 568, rootFontSize: '16px' });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    assert.equal(events[0].kind, 'init');
+    assert.equal(events[0].textScale, 1);
+
+    // Browser root font-size raised to 32px (200% WCAG 1.4.4) caught on resize even if ResizeObserver lags.
+    events.length = 0;
+    rootStyle.fontSize = '32px';
+    win.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 2 }]);
+
+    // Pinch-zoom to 2x at 320px keeps visual band null (not a keyboard inset) and catches font-size changes.
+    events.length = 0;
+    rootStyle.fontSize = '24px';
+    visualViewport.scale = 2;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.5 }]);
+    assert.deepEqual(events.filter(e => e.kind === 'viewport').map(e => e.visual), [null]);
+
+    // Returning from background tab catches root font-size changes made in browser settings.
+    events.length = 0;
+    doc.hidden = false;
+    rootStyle.fontSize = '20px';
+    doc.dispatchEvent({ type: 'visibilitychange' });
+    assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.25 }]);
+    assert.equal(events.some(e => e.kind === 'visibility' && e.visible === true), true);
+
+    dispose();
 });

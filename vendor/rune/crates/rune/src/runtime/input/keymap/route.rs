@@ -22,7 +22,8 @@ impl RuntimeCore {
             .into_iter()
             .filter(|&j| !self.node_disabled(j))
             .filter_map(|j| {
-                let f = self.tree.nodes[j]
+                let f = self.tree.nodes
+                    .get(j)?
                     .handlers
                     .get()?
                     .keymap
@@ -37,7 +38,7 @@ impl RuntimeCore {
                 key_repeat: one.key_repeat,
                 key_inferred: one.key_inferred,
                 key_fallback: one.key_fallback,
-                key_rtl: self.tree.nodes[j].flow == crate::el::Flow::Rtl,
+                key_rtl: self.tree.nodes.get(j).is_some_and(|n| n.flow() == crate::el::Flow::Rtl),
                 by_keys: one.by_keys,
                 mods: one.mods,
                 key_modifier_state: one.key_modifier_state,
@@ -165,6 +166,7 @@ impl RuntimeCore {
             let chain = self.keymap_focus_chain(layer_scope);
             let (resolved, layers) = self.resolve_chain_contexts(&chain);
             let layer_refs: Vec<&KeyContext> = layers.iter().collect();
+            let key_platform = Some(self.kbd.key_platform);
             let strokes: Vec<StrokeRef<'_>> = keys[..n]
                 .iter()
                 .map(|k| StrokeRef {
@@ -172,6 +174,7 @@ impl RuntimeCore {
                     key_base: k.key_base,
                     physical_key: k.physical_key,
                     key_modifier_state: k.key_modifier_state,
+                    key_platform,
                 })
                 .collect();
             let m = keymap.match_strokes(&strokes, &resolved, &layer_refs);
@@ -275,12 +278,7 @@ impl RuntimeCore {
         let chain = self.keymap_focus_chain(layer_scope);
         let (resolved, layers) = self.resolve_chain_contexts(&chain);
         let layer_refs: Vec<&KeyContext> = layers.iter().collect();
-        let cur = StrokeRef {
-            ev,
-            key_base: one.key_base,
-            physical_key: one.physical_key,
-            key_modifier_state: one.key_modifier_state,
-        };
+        let cur = StrokeRef::from_tx(ev, one);
         let m = keymap.match_strokes(&[cur], &resolved, &layer_refs);
         if m.has_longer_prefix {
             if repeat {
@@ -296,7 +294,7 @@ impl RuntimeCore {
                 let scope = PendingScope {
                     focus_gen: self.kbd.focus_gen,
                     focus_path: self.kbd.focus.owned(),
-                    layer_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+                    layer_path: layer_scope.and_then(|l| self.tree.nodes.get(l)).map(|n| n.path.to_string()),
                     modal_top: self.kbd.modal_focus.top().map(str::to_owned),
                     context: resolved,
                 };
@@ -376,6 +374,7 @@ impl RuntimeCore {
             let (resolved, layers) = self.resolve_chain_contexts(&chain);
             let layer_refs: Vec<&KeyContext> = layers.iter().collect();
             let pending_snapshot: Vec<BufferedKey> = self.kbd.keymap.machine.pending_keys().to_vec();
+            let key_platform = Some(self.kbd.key_platform);
             let mut strokes: Vec<StrokeRef<'_>> = Vec::with_capacity(pending_snapshot.len() + 1);
             for k in &pending_snapshot {
                 strokes.push(StrokeRef {
@@ -383,14 +382,10 @@ impl RuntimeCore {
                     key_base: k.key_base,
                     physical_key: k.physical_key,
                     key_modifier_state: k.key_modifier_state,
+                    key_platform,
                 });
             }
-            strokes.push(StrokeRef {
-                ev,
-                key_base: one.key_base,
-                physical_key: one.physical_key,
-                key_modifier_state: one.key_modifier_state,
-            });
+            strokes.push(StrokeRef::from_tx(ev, one));
             let m = keymap.match_strokes(&strokes, &resolved, &layer_refs);
             if m.has_longer_prefix {
                 if !repeat && let Some(chord) = m.last_chord {

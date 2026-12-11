@@ -36,6 +36,8 @@ pub(super) struct PendingApp {
     pub(super) document: bool,
     pub(super) fit_height: bool,
     pub(super) transparent: bool,
+    pub(super) click_through_empty: bool,
+    pub(super) preserve_host_focus: bool,
     pub(super) srgb_blend: bool,
     pub(super) keep_awake: bool,
     pub(super) cpu_first: crate::CpuFirst,
@@ -88,7 +90,11 @@ pub(super) fn resolve_web_automation(default: bool) -> bool {
         return default;
     }
     if let Some(s) = val.as_string() {
-        !matches!(s.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off")
+        let trimmed = s.trim();
+        !(trimmed.is_empty()
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("off"))
     } else {
         val.is_truthy()
     }
@@ -414,6 +420,8 @@ impl<S: 'static> TypedWebApp<S> {
         let canvas_id = app.canvas_id.take();
         let fit_height = app.fit_content_height;
         let transparent = app.window_options.transparent;
+        let click_through_empty = app.click_through_empty;
+        let preserve_host_focus = app.preserve_host_focus;
         let srgb_blend = app.runtime.srgb_blend;
         let keep_awake = app.keep_awake;
         let cpu_first = app.cpu_first;
@@ -450,6 +458,8 @@ impl<S: 'static> TypedWebApp<S> {
             document,
             fit_height,
             transparent,
+            click_through_empty,
+            preserve_host_focus,
             srgb_blend,
             keep_awake,
             cpu_first,

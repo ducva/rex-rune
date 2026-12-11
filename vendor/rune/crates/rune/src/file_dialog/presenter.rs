@@ -148,6 +148,7 @@ impl Presenter {
 
     /// Dismisses any in-flight native file dialog future (and macOS sheet) after the runtime's
     /// pending dialog has already been resolved synthetically (for example via `--inspect-socket`).
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
     pub(crate) fn dismiss(&mut self) {
         self.stop();
     }
@@ -235,7 +236,7 @@ mod tests {
         let ParseOutcome::Request(req) = parse_line(raw) else {
             panic!("expected valid input request for {raw}");
         };
-        let Method::Input { events, .. } = req.method else {
+        let Method::Input(input) = req.method else {
             panic!("expected Method::Input for {raw}");
         };
         let (mut last_down, mut drag_target, mut dismissed) = ((0.0, 0.0), None, Vec::new());
@@ -243,7 +244,7 @@ mod tests {
         let res = dispatch_inspect_events(
             core,
             &mut app,
-            &events,
+            &input.events,
             "main",
             &mut last_down,
             &mut drag_target,

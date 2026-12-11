@@ -21,7 +21,7 @@ fn prepare_export(spec_size: (f32, f32), args: &Args) -> Result<ExportPlan, Stri
     let out = args.html.clone().expect("--html");
     let base_size = args.stage.or(args.size).unwrap_or(spec_size);
     let mut widths = if args.html_widths.is_empty() { vec![base_size.0] } else { args.html_widths.clone() };
-    widths.sort_by(f32::total_cmp);
+    widths.sort_unstable_by(f32::total_cmp);
     widths.dedup();
     let height = base_size.1;
     let scale = args.scale.unwrap_or(2.0);
@@ -107,19 +107,19 @@ pub(crate) fn settle_core(core: &mut crate::runtime::RuntimeCore, app: &mut dyn 
 /// Puts the stylesheet and the body into `template` at `<!-- rune:css -->` and
 /// `<!-- rune:body -->`; without those markers, before `</head>` and after `<body…>`.
 pub(crate) fn fill(template: &str, css: &str, body: &str) -> String {
-    let style = format!("<style data-rune-static>{css}</style>");
+    let style = ["<style data-rune-static>", css, "</style>"].concat();
     let with_css = if template.contains(CSS_MARK) {
         template.replacen(CSS_MARK, &style, 1)
     } else if let Some(at) = template.find("</head>") {
-        format!("{}{style}{}", &template[..at], &template[at..])
+        [&template[..at], style.as_str(), &template[at..]].concat()
     } else {
-        format!("{style}{template}")
+        [style.as_str(), template].concat()
     };
     if with_css.contains(BODY_MARK) { return with_css.replacen(BODY_MARK, body, 1); }
     let at = with_css.find("<body").and_then(|b| with_css[b..].find('>').map(|e| b + e + 1));
     match at {
-        Some(at) => format!("{}{body}{}", &with_css[..at], &with_css[at..]),
-        None => format!("{with_css}{body}"),
+        Some(at) => [&with_css[..at], body, &with_css[at..]].concat(),
+        None => [with_css.as_str(), body].concat(),
     }
 }
 

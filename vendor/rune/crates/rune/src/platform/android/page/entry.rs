@@ -39,6 +39,7 @@ pub(crate) struct StackEnv {
     pub(crate) touch_long_press: Option<f64>,
     pub(crate) accent: crate::SystemAccent,
     pub(crate) reduced_transparency: bool,
+    pub(crate) text_scale: f32,
 }
 
 impl Default for StackEnv {
@@ -54,6 +55,7 @@ impl Default for StackEnv {
             touch_long_press: None,
             accent: crate::SystemAccent::DEFAULT,
             reduced_transparency: false,
+            text_scale: crate::platform::text_scale::DEFAULT,
         }
     }
 }
@@ -152,6 +154,8 @@ impl PageEntry {
             damage: EmbedDamage::default(),
             #[cfg(target_os = "android")]
             renderer_generation: 0,
+            #[cfg(target_os = "android")]
+            renderer_gpu_generation: 0,
             env_touch_controls: true,
             focused: false,
             _incoming: incoming,
@@ -218,6 +222,8 @@ impl PageEntry {
             damage: EmbedDamage::default(),
             #[cfg(target_os = "android")]
             renderer_generation: 0,
+            #[cfg(target_os = "android")]
+            renderer_gpu_generation: 0,
             env_touch_controls: true,
             focused: false,
             _incoming: crate::open_url::incoming::Listeners::default(),
@@ -275,6 +281,8 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) damage: EmbedDamage,
     #[cfg(target_os = "android")]
     pub(super) renderer_generation: u64,
+    #[cfg(target_os = "android")]
+    pub(super) renderer_gpu_generation: u64,
     env_touch_controls: bool,
     focused: bool,
     _incoming: crate::open_url::incoming::Listeners,
@@ -394,6 +402,7 @@ impl<S: 'static> TypedPage<S> {
         }
         core.set_system_accent(env.accent);
         core.set_system_reduced_transparency(env.reduced_transparency);
+        core.set_system_text_scale(env.text_scale);
         if self.compositor.is_some() {
             core.track_marks = true;
         }
@@ -424,6 +433,7 @@ impl<S: 'static> TypedPage<S> {
             core.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
             core.set_system_accent(env.accent);
             core.set_system_reduced_transparency(env.reduced_transparency);
+            core.set_system_text_scale(env.text_scale);
         }
         self.handle.set_non_winit_scale(Some(f64::from(env.scale)));
     }

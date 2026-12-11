@@ -202,7 +202,13 @@ define_flags! {
         name: "--inspect-socket",
         value: FlagValue::Required("PATH"),
         experimental: true,
-        description: "listen on a local JSON-RPC 2.0 socket to inspect and drive a window (or headless with --realtime)",
+        description: "listen on a local JSON-RPC 2.0 socket (or stdin) to inspect and drive a window (or headless with --realtime)",
+    },
+    InspectBackground => {
+        name: "--inspect-background",
+        value: FlagValue::None,
+        experimental: true,
+        description: "keep driven windows non-activating in the background while using --inspect-socket",
     },
     ListScenes => {
         name: "--list-scenes",
@@ -294,6 +300,11 @@ define_flags! {
         value: FlagValue::Required("N"),
         description: "frame rate for dumped frames and video (default 60)",
     },
+    Shutter => {
+        name: "--shutter",
+        value: FlagValue::Required("N[:ANGLE]"),
+        description: "render N subframes per captured frame and average in linear light (default angle 180)",
+    },
     Out => {
         name: "--out",
         value: FlagValue::Required("DIR"),
@@ -303,6 +314,26 @@ define_flags! {
         name: "--video",
         value: FlagValue::Required("OUT.mp4"),
         description: "stream frames into ffmpeg (.mp4, .mov, .webm)",
+    },
+    Codec => {
+        name: "--codec",
+        value: FlagValue::Required("CODEC"),
+        description: "video codec override for --video: h264 or hevc (Main 10 for >8-bit)",
+    },
+    Prores => {
+        name: "--prores",
+        value: FlagValue::Required("PROFILE"),
+        description: "ProRes profile override for .mov --video: 4444, 4444xq, or 422hq",
+    },
+    Crf => {
+        name: "--crf",
+        value: FlagValue::Required("N"),
+        description: "constant rate factor override for --video (0-51 H.264/HEVC, 0-63 VP9)",
+    },
+    Bitrate => {
+        name: "--bitrate",
+        value: FlagValue::Required("RATE"),
+        description: "target video bitrate override for --video (for example 20M or 8000k)",
     },
     Duration => {
         name: "--duration",
@@ -463,40 +494,31 @@ pub(super) fn help_text() -> String {
     let mut regular = String::from("usage: <app> [window]\n");
     let mut experimental = String::from("\nExperimental flags (subject to change):\n");
     for spec in flags_for(true) {
-        let Some(line) = help_line(spec) else { continue };
-        if spec.experimental {
-            experimental.push_str(&line);
-        } else {
-            regular.push_str(&line);
-        }
+        let out = if spec.experimental { &mut experimental } else { &mut regular };
+        push_help_line(out, spec);
     }
     regular.push_str(&experimental);
     regular.push_str("\n  other arguments are passed to the app (rune::tooling::extra_args)\n");
     regular
 }
 
-/// One flag's help line, `  --name [VALUE]  description`, in the first column that fits; `None`
-/// for a flag gated behind a Cargo feature.
-fn help_line(spec: &FlagSpec) -> Option<String> {
+/// Appends one flag's help line, `  --name [VALUE]  description`, in the first column that fits;
+/// nothing for a flag gated behind a Cargo feature. Writes straight into `out`: no per-line
+/// `String`, usage buffer or `" ".repeat(pad)` allocation (`{:pad$}` pads in place).
+fn push_help_line(out: &mut String, spec: &FlagSpec) {
+    use std::fmt::Write as _;
     if spec.feature.is_some() {
-        return None;
+        return;
     }
-    let mut usage = spec.name.to_owned();
-    match spec.value {
-        FlagValue::None => {}
-        FlagValue::Required(value) => {
-            usage.push(' ');
-            usage.push_str(value);
-        }
-        FlagValue::Optional(value) => {
-            usage.push_str(" [");
-            usage.push_str(value);
-            usage.push(']');
-        }
-    }
+    let (open, value, close) = match spec.value {
+        FlagValue::None => ("", "", ""),
+        FlagValue::Required(value) => (" ", value, ""),
+        FlagValue::Optional(value) => (" [", value, "]"),
+    };
     const COLUMN: usize = 22;
-    let pad = COLUMN.saturating_sub(usage.len()).max(1);
-    Some(format!("  {usage}{}{}\n", " ".repeat(pad), spec.description))
+    let usage_len = spec.name.len() + open.len() + value.len() + close.len();
+    let pad = COLUMN.saturating_sub(usage_len).max(1);
+    writeln!(out, "  {}{open}{value}{close}{:pad$}{}", spec.name, "", spec.description).ok();
 }
 
 /// Static metadata for every command-line flag Rune's tooling parser accepts in this build.

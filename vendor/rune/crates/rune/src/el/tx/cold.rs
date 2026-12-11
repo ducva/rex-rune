@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead, PrimarySelectionRead};
 
-use super::{FocusAsk, FullScreenRequest, KeyedWake, KeyedWakeOp, MenuReturnFocusOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
+use super::{FocusAsk, FullScreenRequest, GpuResourcesRead, KeyedWake, KeyedWakeOp, MenuReturnFocusOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
 
 /// Type-erased `SharedWindowSpec<S>` + `WindowHandle` queued by `Tx::open_shared_window`.
 #[derive(Clone)]
@@ -164,6 +164,8 @@ tx_cold_fields! {
             /// `Tx::grow_visible_tail_from`: (stack, row, panel).
             tail_rooms: Vec<(String, String, String)>,
             pick_reads: Vec<PickRead>,
+            /// `Tx::read_gpu_resources`: on-demand renderer GPU byte breakdown callbacks.
+            gpu_resource_reads: Vec<GpuResourcesRead>,
             /// Batched post-layout highlight reads (`Tx::read_highlights_after_layout*`).
             highlight_reads: Vec<crate::runtime::HighlightReadRequest>,
             /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
@@ -175,6 +177,8 @@ tx_cold_fields! {
             primary_format_reads: Vec<(String, ClipboardFormatRead)>,
             frame_captures: Vec<crate::frame::capture::CaptureRequest>,
             after_presented: Vec<crate::frame::after_presented::AfterPresentedRequest>,
+            /// One-shot `Tx::on_anim_complete(token, f)` callbacks latched into `MotionState`.
+            anim_completions: Vec<crate::runtime::AnimCompleteRequest>,
             /// `Tx::invalidate_memos_by_prefix`.
             evict_memos: Vec<String>,
             /// `Tx::invalidate_region` / `Tx::retained_only`, in call order.
@@ -208,7 +212,6 @@ tx_cold_fields! {
         or {
             /// `Tx::unclipped_flights`.
             unclipped_flights: bool,
-            paste: bool,
             /// `Tx::request_urgent_frame`: arms one-shot urgent frame admission on macOS.
             urgent_frame: bool,
             /// User-initiated close request (macOS unhandled ⌘W / Window › Close, assistive activation of
@@ -227,6 +230,8 @@ tx_cold_fields! {
             cancel_pending_key_sequence: bool,
             /// `Tx::recover_panic`: clears this window's panic-recovery fallback state.
             recover_panic: bool,
+            /// `Tx::release_damage_copy`: drops the retained full-window partial-damage texture.
+            release_damage_copy: bool,
             /// `Tx::register_remote_notifications`: calls `UIApplication.registerForRemoteNotifications` on iOS.
             register_remote_notifications: bool,
         }
@@ -311,6 +316,8 @@ tx_cold_fields! {
             /// `Tx::resolve_popup_menu`: `Some(Some(id))` picks an item, `Some(None)` dismisses.
             popup_menu_resolution: Option<Option<String>>,
             window_frame: Option<crate::window::frame::FrameRequest>,
+            /// Number of `Tx::request_paste` calls queued in this transaction (saturating).
+            paste: u8,
             clear_secret: bool,
             copy: Option<crate::ClipboardWrite>,
             copy_image_callback: Option<CopyImageCallback>,
@@ -373,6 +380,7 @@ impl TxCold {
             popup_menu_opened,
             popup_menu_resolution,
             window_frame,
+            paste,
             clear_secret,
             copy,
             copy_image_callback,
@@ -408,6 +416,7 @@ impl TxCold {
         if let Some(request) = window_frame {
             self.window_frame = Some(self.window_frame.unwrap_or_default().merge(request));
         }
+        self.paste = self.paste.saturating_add(paste);
         if clear_secret && self.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy = None; }
         self.clear_secret |= clear_secret;
         if copy.is_some() {

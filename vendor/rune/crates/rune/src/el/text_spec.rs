@@ -2,18 +2,23 @@
 use crate::cold::{Cold, Empty};
 use crate::color::Color;
 use crate::el::{Align, LinkFn, LinkHoverFn, LinkSecondaryFn};
-use crate::text::{Link, Span};
+use crate::text::Link;
 use crate::tok::TextStyle;
 
 mod decorations;
 mod ranges;
+mod shared_spans;
 mod style_ref;
+mod text_str;
 
 pub use decorations::{LineFill, TextShadow, TextStroke};
 pub(crate) use decorations::{Elide, MAX_TEXT_SHADOW_BLUR, MAX_TEXT_STROKE_WIDTH};
 pub(crate) use ranges::{Extract, LinkIds, sort_dedup_a11y_replacements, wipe_links, wipe_string};
+pub use shared_spans::{SealedSpanProof, SharedSpans};
+pub(crate) use shared_spans::spans_already_flat;
 pub use style_ref::StyleBox;
 pub(crate) use style_ref::StyleRef;
+pub use text_str::{InlineTextStr, IntoTextStr, TextStr};
 
 /// What streaming text reveal ([`El::reveal`](crate::El::reveal)) schedules fade starts for.
 #[repr(u8)]
@@ -33,8 +38,8 @@ pub enum RevealUnit {
 /// rules, authored `source`, live text) wait behind `cold`, allocated on the first write.
 #[derive(Clone)]
 pub struct TextSpec {
-    pub content: String,
-    pub spans: Vec<Span>,
+    pub content: TextStr,
+    pub spans: SharedSpans,
     /// Interned `TextStyle` (`None` = `BODY`), read as `spec.style` via `Deref<Target = StyleBox>`.
     pub(crate) style_ref: StyleRef,
     pub(crate) cold: Cold<TextCold>,
@@ -395,10 +400,10 @@ const _: () = assert!(std::mem::size_of::<TextCold>() <= 96);
 
 impl TextSpec {
     /// A plain text showing `content`, in the body style.
-    pub(crate) fn new(content: String) -> TextSpec {
+    pub(crate) fn new(content: TextStr) -> TextSpec {
         TextSpec {
             content,
-            spans: Vec::new(),
+            spans: SharedSpans::EMPTY,
             style_ref: StyleRef::NONE,
             cold: Cold::NONE,
             shape_key: 0,
@@ -506,7 +511,7 @@ impl TextSpec {
     /// A glyph-less positioned text layer backed by `positioned` (selectable by default,
     /// leaving `content` empty so view builds copy zero bytes).
     pub(crate) fn new_positioned(positioned: crate::text::PositionedText) -> TextSpec {
-        let mut spec = TextSpec::new(String::new());
+        let mut spec = TextSpec::new(TextStr::EMPTY);
         spec.selectable = true;
         spec.flags.set(TextFlags::SELECTABLE_CURSOR, true);
         spec.cold.positioned = Some(positioned);
@@ -550,13 +555,13 @@ impl TextSpec {
     pub(crate) fn sync_input_content(&mut self, edit: &crate::edit::TextEdit) {
         if edit.is_direct_display() {
             if !self.content.is_empty() || self.content.capacity() > 0 {
-                if self.redacted { wipe_string(&mut self.content); }
-                self.content = String::new();
+                if self.redacted { self.content.wipe(); }
+                self.content = TextStr::EMPTY;
             }
             self.set_input_plain_content(true);
             self.clear_shape();
         } else {
-            self.replace_content(edit.display().0);
+            self.replace_content(edit.display().0.into());
         }
     }
 
@@ -580,14 +585,17 @@ impl TextSpec {
 
     /// Borrowed read-only layout inputs resolving plain input content against `input`.
     pub(crate) fn as_text_input_with<'a>(&'a self, input: Option<&'a crate::el::InputSpec>, scale: f32) -> crate::text::TextInput<'a> {
-        self.as_text_input_for(self.display_str(input), scale, input.is_some())
+        let single_line = input.is_some_and(|i| i.single_line);
+        let mut out = self.as_text_input_for(self.display_str(input), scale, input.is_some() && !single_line);
+        if single_line { out.by_paragraph = false; }
+        out
     }
 
     /// Borrowed read-only layout inputs over an already-resolved `content` slice.
     pub(crate) fn as_text_input_for<'a>(&'a self, content: &'a str, scale: f32, input: bool) -> crate::text::TextInput<'a> {
         crate::text::TextInput {
             content,
-            spans: &self.spans,
+            spans: if self.spans.proof().is_paint_only_and_disjoint() { &[] } else { &self.spans },
             blocks: &self.cold.blocks,
             code_block: self.cold.code_block_style.layout(),
             pills: &self.cold.pills,
@@ -656,7 +664,7 @@ impl TextSpec {
 
     /// [`crate::text::shape_key`] of `content` with this text's style and attributes.
     pub(crate) fn fresh_shape_key_for(&self, content: &str, scale: f32) -> u64 {
-        let key = crate::text::shape_key(content, &self.spans, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
+        let key = crate::text::shape_key(content, if self.spans.proof().is_paint_only() { &[] } else { &self.spans }, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
         let key = crate::text::mix_span_boxes(key, &self.cold.span_boxes);
         let key = crate::text::mix_inline_boxes(key, &self.cold.inline_boxes);
         let key = crate::text::mix_line_widgets(key, &self.cold.line_widgets);
@@ -691,12 +699,76 @@ impl TextSpec {
 
     /// Like [`Self::by_paragraph`], inspecting an already-resolved `content` slice.
     pub(crate) fn by_paragraph_for(&self, content: &str, input: bool) -> bool {
-        (input || self.by_line) && self.wrap && !self.redacted && !self.truncate && !self.truncate_fade
+        (input || self.by_line) && !self.redacted && !self.truncate && !self.truncate_fade
             && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none()
             && self.cold.inline_boxes.is_empty()
             && self.cold.trailing_last_line.is_none()
             && !self.cold.text_columns.is_active()
             && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
+    }
+}
+
+#[inline] fn vec_cap_bytes<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }
+#[inline] fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize { if opt.is_some() { std::mem::size_of::<T>() } else { 0 } }
+
+impl TextRare {
+    /// Retained heap bytes owned by this `TextRare` box (excluding the enclosing `Rc` header).
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + vec_cap_bytes(&self.links) + vec_cap_bytes(&self.helps) + vec_cap_bytes(&self.uncopied) + vec_cap_bytes(&self.rings)
+            + vec_cap_bytes(&self.line_layouts) + vec_cap_bytes(&self.strikes) + vec_cap_bytes(&self.double_strikes)
+            + vec_cap_bytes(&self.double_underlines) + vec_cap_bytes(&self.overlines) + vec_cap_bytes(&self.text_decorations)
+            + vec_cap_bytes(&self.span_boxes) + vec_cap_bytes(&self.no_wrap_ranges) + vec_cap_bytes(&self.case_ranges)
+            + vec_cap_bytes(&self.concealed) + vec_cap_bytes(&self.replacements) + vec_cap_bytes(&self.source_uncopied)
+            + vec_cap_bytes(&self.a11y_replacements) + vec_cap_bytes(&self.source_a11y_replacements) + vec_cap_bytes(&self.span_styles)
+            + vec_cap_bytes(&self.font_features) + vec_cap_bytes(&self.inline_boxes) + vec_cap_bytes(&self.inline_anchors)
+            + vec_cap_bytes(&self.line_widgets) + vec_cap_bytes(&self.highlights) + vec_cap_bytes(&self.line_fills)
+            + vec_cap_bytes(&self.blocks) + vec_cap_bytes(&self.soft_breaks) + vec_cap_bytes(&self.pills)
+            + vec_cap_bytes(&self.isolates) + vec_cap_bytes(&self.text_shadows) + opt_box_bytes(&self.text_gradient);
+        if let Some(src) = &self.source {
+            bytes = bytes.saturating_add(std::mem::size_of_val(src.as_ref())).saturating_add(src.text.capacity());
+        }
+        for h in &self.helps { bytes = bytes.saturating_add(h.text.capacity()); }
+        for l in &self.links {
+            bytes = bytes.saturating_add(l.id.capacity())
+                .saturating_add(l.href.as_ref().map_or(0, String::capacity))
+                .saturating_add(l.label.as_ref().map_or(0, String::capacity))
+                .saturating_add(l.help.as_ref().map_or(0, String::capacity));
+        }
+        for (_, _, s) in self.replacements.iter().chain(&self.a11y_replacements).chain(&self.source_a11y_replacements) {
+            bytes = bytes.saturating_add(s.capacity());
+        }
+        for p in &self.pills { bytes = bytes.saturating_add(opt_box_bytes(&p.bare)); }
+        bytes
+    }
+}
+
+impl TextSpec {
+    /// Retained heap bytes owned by this `TextSpec` (excluding the enclosing `SharedBox` `Rc`
+    /// header), deduplicating shared `TextCold`, `TextRare`, and `copy_prefix` `Rc` boxes via
+    /// `seen` only when `strong_count() > 1`.
+    pub(crate) fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
+        let rc_hdr = 2 * std::mem::size_of::<usize>();
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.content.retained_bytes(seen))
+            .saturating_add(self.spans.retained_bytes(seen));
+        if let Some(tc) = self.cold.get()
+            && (self.cold.strong_count() == 1 || seen.insert(std::ptr::from_ref(tc).addr()))
+        {
+            bytes = bytes.saturating_add(rc_hdr).saturating_add(std::mem::size_of::<TextCold>());
+            if let Some(prefix) = &tc.copy_prefix
+                && (std::rc::Rc::strong_count(prefix) == 1
+                    || seen.insert(std::rc::Rc::as_ptr(prefix).cast::<()>().addr()))
+            {
+                bytes = bytes.saturating_add(rc_hdr).saturating_add(prefix.len());
+            }
+            if let Some(tr) = tc.rare.get()
+                && (tc.rare.strong_count() == 1 || seen.insert(std::ptr::from_ref(tr).addr()))
+            {
+                bytes = bytes.saturating_add(rc_hdr).saturating_add(tr.retained_bytes());
+            }
+        }
+        bytes
     }
 }
 

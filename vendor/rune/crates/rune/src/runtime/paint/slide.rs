@@ -209,6 +209,16 @@ impl paint_state::PaintState {
             && motion.has_loop(n.id) && motion.has_loop(nodes[counter].id)
     }
 
+    /// Parent index of a counter-sliding shimmer child (`i == p + 1` inside a `slide_pair` window).
+    #[inline]
+    pub(in crate::runtime) fn slide_counter_parent(
+        nodes: &[Node],
+        motion: &crate::runtime::tracks::MotionState,
+        i: usize,
+    ) -> Option<usize> {
+        nodes[i].parent().filter(|&p| p + 1 == i && Self::slide_pair(nodes, motion, p))
+    }
+
     /// Paint reached node `i`: a window whose subtree it has passed is complete.
     pub(super) fn slide_node_opens(&mut self, i: usize, instances_len: usize, scale: f32) {
         let c = &mut self.keep.cycles;
@@ -344,7 +354,7 @@ impl paint_state::PaintState {
         if counter >= end || subtree_end(nodes, counter) != end || !slides(nodes[counter].looping.as_deref())
             || !motion.has_loop(nodes[counter].id) { return Err("a slide whose child doesn't slide back"); }
         if !sideways(n.looping.as_deref()) || !sideways(nodes[counter].looping.as_deref()) { return Err("a slide up or down"); }
-        if n.scroll.is_some() || self.row_h[i] >= 0.0 || self.row_mask[i] >= 0.0 { return Err("a slide that scrolls or folds"); }
+        if n.scroll.is_some() || self.row_h_at(i) >= 0.0 || self.row_mask_at(i) >= 0.0 { return Err("a slide that scrolls or folds"); }
         let parent = n.parent().map_or(root_inh, |p| self.inh_scratch[p]);
         let pcold = self.inh_cold_of(&parent);
         if parent.in_cache() || parent.skip_paint() || parent.turn != 0 || pcold.rounded.is_some() || pcold.blur != 0.0 { return Err("a slide in a layer"); }

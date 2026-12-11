@@ -23,15 +23,18 @@ mod hold;
 pub(crate) mod help;
 pub(crate) mod launch;
 pub(crate) mod launch_policy;
+pub(crate) mod lookup;
 #[doc(hidden)]
 pub mod panel_bridge;
 mod pointer;
+pub(crate) mod popup;
 pub(crate) mod presence;
 mod presentation;
 pub(crate) mod restorable_state;
 pub(crate) mod services;
 mod surface;
 pub(crate) mod tabbing;
+pub(crate) mod text_scale;
 pub(crate) mod traffic_lights;
 pub(crate) mod window_shape;
 
@@ -299,6 +302,8 @@ pub(crate) fn set_exclude_from_capture(window: &winit::window::Window, exclude: 
 
 /// Orders a window front without making it key or activating the app.
 pub(crate) fn show_without_focus(window: &winit::window::Window) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.cancel_pending_hide();
     let Some(w) = ns_window(window) else { return };
     w.orderFrontRegardless();
 }
@@ -306,6 +311,8 @@ pub(crate) fn show_without_focus(window: &winit::window::Window) {
 /// Orders an initially hidden window front after deferred setup (such as
 /// `MacWindowOptions::restorable_state`), matching winit's `create_window` ordering.
 pub(crate) fn order_front(window: &winit::window::Window, focus: bool) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.cancel_pending_hide();
     let Some(w) = ns_window(window) else { return };
     if focus {
         w.makeKeyAndOrderFront(None);
@@ -586,31 +593,6 @@ impl Drop for Panel {
         self.panel.orderOut(None);
         self.panel.setContentView(None);
         self.window.setContentView(Some(&self.view));
-    }
-}
-
-thread_local! {
-    /// Each window's count (`WindowHandle::set_taskbar`); the Dock shows their sum.
-    static BADGES: std::cell::RefCell<std::collections::HashMap<u64, u32>> = std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// `window`'s count for the Dock icon's badge, which is the app's: the sum over its windows, none
-/// at 0. Main thread.
-#[allow(unsafe_code)]
-pub(crate) fn dock_badge(window: &winit::window::Window, count: u32) {
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let total: u32 = BADGES.with_borrow_mut(|b| {
-        b.insert(u64::from(window.id()), count);
-        b.values().sum()
-    });
-    let app = NSApplication::sharedApplication(mtm);
-    // SAFETY: AppKit's Dock tile, on the main thread; nil clears the badge.
-    unsafe {
-        let tile: *mut objc2::runtime::AnyObject = msg_send![&app, dockTile];
-        if tile.is_null() { return; }
-        let label = (total > 0).then(|| objc2_foundation::NSString::from_str(&total.to_string()));
-        let label: *const objc2::runtime::AnyObject = label.as_deref().map_or(std::ptr::null(), |l| (l as *const objc2_foundation::NSString).cast());
-        let _: () = msg_send![tile, setBadgeLabel: label];
     }
 }
 

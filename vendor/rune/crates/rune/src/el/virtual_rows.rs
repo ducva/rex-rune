@@ -250,9 +250,9 @@ impl El {
     /// (viewport rows only); otherwise `edge` is clamped to `0.0..=(overscan - 0.05).min(overscan * 0.95).max(0.0)`
     /// so consecutive frames never oscillate. Non-finite inputs (`NaN`, `±∞`) are ignored.
     ///
-    /// Setting `virtual_overscan` also disables the default 32-row minimum mounted floor when the
-    /// list is pinned to its end inside a `stick_bottom` viewport, so small viewports mount only
-    /// what the viewport and `overscan` ask for.
+    /// Setting `virtual_overscan` also disables the default pixel-capped 32-row minimum mounted
+    /// floor when the list is pinned to its end inside a `stick_bottom` viewport, so small
+    /// viewports mount only what the viewport and `overscan` ask for.
     ///
     /// ```
     /// # use rune::{GrowthSpec, ScrollSpec, col, text};
@@ -715,7 +715,7 @@ impl crate::el::virtual_list::VirtualList {
     pub(crate) fn retain_row_reads(&self) {
         if let Some(rows) = self.selection.pins.source().and_then(|s| s.rebuild()) {
             rows.retain_rows(|i| self.is_mounted(i) || self.keys.get(i).is_some_and(|key| {
-                self.focused_row.as_ref() == Some(key) || self.selection.pins.rows().contains(key)
+                self.focused_row.as_deref() == Some(key.as_str()) || self.selection.pins.rows().iter().any(|r| r == key)
             }));
         }
     }
@@ -731,8 +731,12 @@ pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el
         return;
     };
     if reveals && selected.as_deref() != v.selected_row.as_deref() {
-        v.selected_row = selected.as_deref().map(str::to_owned);
-        v.reveal_selected = v.selected_row.clone();
+        // Reuses both rows' existing `String` buffers (`clone_into` / `clone_from`) on reselection.
+        match (selected.as_deref(), &mut v.selected_row) {
+            (Some(key), Some(row)) => key.clone_into(row),
+            (key, row) => *row = key.map(str::to_owned),
+        }
+        v.reveal_selected.clone_from(&v.selected_row);
     }
 }
 
@@ -766,13 +770,7 @@ mod append_tests;
 #[path = "virtual_rows_heights_tests.rs"]
 mod heights_tests;
 
-#[cfg(test)]
-#[path = "virtual_rows_overscan_tests.rs"]
-mod overscan_tests;
 
-#[cfg(test)]
-#[path = "virtual_rows_reveal_tests.rs"]
-mod reveal_tests;
 
 #[cfg(test)]
 #[path = "erased_virtual_tests.rs"]

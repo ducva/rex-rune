@@ -22,7 +22,7 @@ use super::web_math::in_canvas::{
     InCanvasManager, PendingWebOverlay, WebOverlayDefaults,
     compose::{build_window_instances, composite_bgra_over, padded_shadow_bounds_px},
 };
-use super::{Running, Wake, after, input};
+use super::{Running, Wake, after, input, web_math};
 
 thread_local! {
     static OPENED_WAKE: RefCell<Option<EventLoopProxy<Wake>>> = const { RefCell::new(None) };
@@ -237,6 +237,8 @@ impl WebWindows {
             slot_gpu.renderer.set_element_shaders(rt.element_shaders());
             slot_gpu.renderer.set_layer_masks(rt.layer_masks());
             slot_gpu.renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
+            slot_gpu.renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+            slot_gpu.renderer.set_backdrop_filters(rt.backdrop_filters());
             slot_gpu.renderer.prepare_ui(&side.gpu.device, &side.gpu.queue, &mut rt.text.atlas, staged, canvas_px);
             slot_gpu.renderer.draw_over(encoder, target);
         });
@@ -292,6 +294,7 @@ impl WebWindows {
             let scene = Scene::new(staged, &rt.text.atlas, &rt.images, (bw, bh), [0.0; 4])
                 .srgb_blend(rt.srgb_blend())
                 .fade_stops(rt.fade_stops())
+                .backdrop_filters(rt.backdrop_filters())
                 .lcd(false)
                 .font_smoothing(rt.font_smoothing());
             let painted_ok = slot_cpu.painter.paint(&scene, &mut Target::new(&mut slot_cpu.buffer, bw, bh)).is_ok()
@@ -338,7 +341,7 @@ impl Running {
         }
         if added_overlay || res.changed {
             self.last_presented = None;
-            self.full_redraw = true;
+            self.frame_touch.mark_full();
         }
         (added_overlay || res.changed, res.should_quit)
     }
@@ -387,13 +390,13 @@ impl Running {
                     return Some(out.redraw);
                 }
                 if out.redraw {
-                    self.full_redraw = true;
+                    self.frame_touch.mark_full();
                 }
                 None
             }
             WindowEvent::CursorLeft { .. } if !self.app.rt().touching() => {
                 if self.in_canvas.manager.pointer_leave() {
-                    self.full_redraw = true;
+                    self.frame_touch.mark_full();
                 }
                 None
             }
@@ -426,17 +429,18 @@ impl Running {
                         self.sync_input(true);
                     } else if let Some(act) = out.action {
                         let req = crate::input::host_events::web_mouse_activate(act);
+                        let phf = self.input.preserve_host_focus;
                         let should = self
                             .in_canvas
                             .manager
                             .focused_rt()
-                            .is_some_and(|(rt, _)| crate::runtime::web_runtime::should_activate_web(req, rt));
+                            .is_some_and(|(rt, _)| web_math::focus_policy::should_activate_web_for_policy(req, rt, phf));
                         self.sync_input(should);
                     }
                     return Some(out.redraw || drained);
                 }
                 if out.redraw || drained {
-                    self.full_redraw = true;
+                    self.frame_touch.mark_full();
                 }
                 None
             }
@@ -490,13 +494,13 @@ impl Running {
         if kind == "focus" {
             let focused = event["focused"].as_bool().unwrap_or(false);
             if !self.in_canvas.manager.set_host_focused(focused) {
-                self.full_redraw = true;
+                self.frame_touch.mark_full();
                 return Some(true);
             }
             return None;
         }
         if kind == "leave" && self.in_canvas.manager.pointer_leave() {
-            self.full_redraw = true;
+            self.frame_touch.mark_full();
         }
         self.in_canvas.manager.focused_slot()?;
         let mut activate_field = false;
@@ -546,6 +550,16 @@ impl Running {
                     return Some(false);
                 }
             }
+            "canvas_blur" => {
+                let changed = self
+                    .in_canvas
+                    .manager
+                    .focused_rt_mut()
+                    .is_some_and(|(rt, _)| rt.web_canvas_blur());
+                if !changed {
+                    return Some(false);
+                }
+            }
             _ => return None,
         }
         if is_key && let Some((rt, _)) = self.in_canvas.manager.focused_rt_mut() {
@@ -556,7 +570,7 @@ impl Running {
         if let Some((rt, _)) = self.in_canvas.manager.focused_rt() {
             self.cursor.apply(window, rt.cursor(), rt.pointer().is_some());
         }
-        self.full_redraw = true;
+        self.frame_touch.mark_full();
         Some(true)
     }
 
@@ -566,6 +580,7 @@ impl Running {
         let Some((rt, content)) = self.in_canvas.manager.focused_rt_mut() else {
             return false;
         };
+        let rune_focused = web_math::focus_policy::has_rune_focus(rt);
         let (reset, caret) = crate::input::host_events::ime_sync_state(rt);
         if reset {
             input::cancel_ime(&self.input.handle);
@@ -577,6 +592,7 @@ impl Running {
                 input::sync_caret(&self.input.handle, x, y, w, h);
             }
         }
+        self.input.sync_rune_focus_state(rune_focused);
         if rt.web_context(&mut self.input.mirror) || reset {
             self.input.sync_mirror();
         }

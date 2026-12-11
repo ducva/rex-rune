@@ -263,9 +263,17 @@ impl RuntimeCore {
         self.step_touch(TouchEvent::Up { id, velocity });
     }
 
+    #[inline]
+    fn is_touch_viewport_hidden(&self, id: NodeId) -> bool {
+        self.tree.node_index.get(&id).is_some_and(|&i| self.tree.nodes[i].hidden())
+    }
+
     /// Own the touched viewport's panned axis through momentum and its edge return. Other
     /// viewports use the native wheel path, including native clamping and stick-to-bottom.
     pub(in crate::runtime) fn step_touch_scroll(&mut self, id: NodeId, overflow: f64, dt: f32, horizontal: bool) -> Option<bool> {
+        if self.is_touch_viewport_hidden(id) {
+            return None;
+        }
         let effects = step(self.pointer.touch_scroll_mut(), TouchEvent::Tick { id, horizontal, overflow, dt });
         self.apply_touch(effects)
     }
@@ -284,11 +292,13 @@ impl RuntimeCore {
             match effect {
                 TouchEffect::Halt(id) => {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.halt(); }
+                    self.cancel_glide_reveal_for(id);
                 }
                 TouchEffect::StopAcross(id) => {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) && matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Wheel(_) | XMotion::Glide { snap: true, .. }) { st.x.motion = XMotion::Rest; }
                 }
                 TouchEffect::Fling { id, horizontal, velocity } => {
+                    if self.is_touch_viewport_hidden(id) { continue; }
                     let clamped = f64::from(velocity.clamp(-8000.0, 8000.0));
                     let Some(offset_vel) = self.scroll.scrolls.get(&id).map(|st| {
                         if horizontal { st.x.toward(clamped) as f32 } else { -clamped as f32 }
@@ -302,6 +312,8 @@ impl RuntimeCore {
                     }
                 }
                 TouchEffect::Pan { id, origin, horizontal, d } => {
+                    if self.is_touch_viewport_hidden(id) { continue; }
+                    let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.now_clock());
                     let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                     let toward = if horizontal { st.x.toward(f64::from(d)) } else { -f64::from(d) };
                     let (offset, max) = st.axis(horizontal);
@@ -310,10 +322,15 @@ impl RuntimeCore {
                     let moved = (*offset - before).abs() > 1e-6;
                     if !horizontal { st.mode = st.mode.to_rest(); }
                     st.moved();
-                    if moved { st.note_source(crate::ScrollSource::Direct); }
+                    if moved {
+                        st.note_source(crate::ScrollSource::Direct);
+                        if track_hand { st.hand_moved(now); }
+                    }
+                    if !horizontal { self.cancel_glide_reveal_for(id); }
                     self.pointer.scroll_cancels_press(&self.tree, id);
                 }
                 TouchEffect::Hold { id, horizontal, overflow } => {
+                    if self.is_touch_viewport_hidden(id) { continue; }
                     let trackpad_hold = match self.scroll.trackpad_state() {
                         scroll_trackpad::State::Panning { id: tp_id, horizontal: tp_h, .. } => {
                             tp_id == id && tp_h == horizontal
@@ -353,6 +370,8 @@ impl RuntimeCore {
                     active = Some(false);
                 }
                 TouchEffect::Coast { id, horizontal, overflow, dt } => {
+                    if self.is_touch_viewport_hidden(id) { continue; }
+                    let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.clock);
                     let moving = {
                         let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                         if horizontal { st.x.max = overflow.max(0.0); } else { st.max = overflow.max(0.0); }
@@ -375,9 +394,11 @@ impl RuntimeCore {
                             v *= decay;
                             if (*offset - before).abs() > 1e-6 { crate::ScrollSource::Momentum } else { crate::ScrollSource::None }
                         };
+                        let moved = (*offset - before).abs() > 1e-6;
                         let moving = v.abs() > 1.0 || *offset < 0.0 || *offset > max;
                         let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: v0.abs() > 1.0 || before != edge, source });
                         if horizontal { st.x.set_coast(v); } else if v != 0.0 { st.mode = st.mode.to_momentum(v); } else { st.halt(); }
+                        if moved && track_hand { st.hand_moved(now); }
                         moving
                     };
                     self.step_touch(TouchEvent::Settled { moving });

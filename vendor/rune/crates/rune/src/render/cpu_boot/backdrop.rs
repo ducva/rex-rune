@@ -17,10 +17,11 @@ use crate::render::instance::shader_consts;
 /// The composite's pixels: the rect inside its clip, by whole pixels (the GPU's scissor).
 pub(super) fn bounds(i: &Instance, viewport: (u32, u32)) -> [i32; 4] {
     let (r, c) = (i.rect, i.clip);
-    let x0 = r[0].max(c[0]).floor().clamp(0.0, viewport.0 as f32);
-    let y0 = r[1].max(c[1]).floor().clamp(0.0, viewport.1 as f32);
-    let x1 = (r[0] + r[2]).min(c[2]).ceil().clamp(0.0, viewport.0 as f32);
-    let y1 = (r[1] + r[3]).min(c[3]).ceil().clamp(0.0, viewport.1 as f32);
+    let (rx0, ry0) = (r[0].max(c[0]).max(0.0), r[1].max(c[1]).max(0.0));
+    let (rx1, ry1) = ((r[0] + r[2]).min(c[2]).min(viewport.0 as f32), (r[1] + r[3]).min(c[3]).min(viewport.1 as f32));
+    if !(rx1 > rx0 && ry1 > ry0) { return [0; 4]; }
+    let (x0, y0) = (rx0.floor().clamp(0.0, viewport.0 as f32), ry0.floor().clamp(0.0, viewport.1 as f32));
+    let (x1, y1) = (rx1.ceil().clamp(0.0, viewport.0 as f32), ry1.ceil().clamp(0.0, viewport.1 as f32));
     if x1 <= x0 || y1 <= y0 { return [0; 4]; }
     [x0 as i32, y0 as i32, x1 as i32, y1 as i32]
 }
@@ -229,13 +230,23 @@ fn down13(s: impl Fn([f32; 2]) -> [f32; 4]) -> [f32; 4] {
     ])
 }
 
-/// The composite at pixel centre `p`: the blurred premultiplied sample and the rounded-rect,
-/// clip, and opacity coverage in `0..=1`.
-pub(super) fn composite(b: &Blurred, i: &Instance, clip: &Clip, p: [f32; 2]) -> ([f32; 4], f32) {
+/// The composite at pixel centre `p`: the blurred (and optionally colour-matrix filtered)
+/// premultiplied sample and the rounded-rect, clip, and opacity coverage in `0..=1`.
+pub(super) fn composite(
+    b: &Blurred,
+    i: &Instance,
+    clip: &Clip,
+    p: [f32; 2],
+    filter: Option<crate::color_matrix::ColorMatrix>,
+    srgb_blend: bool,
+) -> ([f32; 4], f32) {
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
     let d = sd_rounded([p[0] - i.rect[0] - half[0], p[1] - i.rect[1] - half[1]], half, i.radii);
     let cov = (0.5 - d).clamp(0.0, 1.0) * clip.alpha(p) * i.fill[3];
     if cov <= 0.0 { return ([0.0; 4], 0.0); }
-    let col = b.up.sample([(p[0] - b.place[0]) / b.place[2], (p[1] - b.place[1]) / b.place[3]]);
+    let mut col = b.up.sample([(p[0] - b.place[0]) / b.place[2], (p[1] - b.place[1]) / b.place[3]]);
+    if let Some(matrix) = filter {
+        col = matrix.apply_premul(col, srgb_blend);
+    }
     (col, cov)
 }

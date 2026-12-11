@@ -26,6 +26,7 @@ struct PaintedScrollBase {
     v_inh: [f32; 4],
     drawn: Vec<[f32; 2]>,
     inh: Vec<[f32; 4]>,
+    sticky_frame: Vec<[f32; 8]>,
     hits: Vec<[f32; 4]>,
     wheel: Vec<[f32; 4]>,
     overlay: Vec<[f32; 4]>,
@@ -149,7 +150,7 @@ impl RuntimeCore {
     /// `LineLayout { nowrap: true }` descendants (rejected during `record_scroll_slots`).
     fn plain_scroll_overflow_x(&self, v: usize) -> f64 {
         let view = self.tree.nodes[v].target;
-        let flow = self.tree.nodes[v].flow;
+        let flow = self.tree.nodes[v].flow();
         let content_w = self.scroll_children(v)
             .map(|c| {
                 let r = self.tree.nodes[c].target;
@@ -163,12 +164,57 @@ impl RuntimeCore {
         content_w - f64::from(view[2] - view[0])
     }
 
+    /// Node indices whose drawn geometry an external `El::above` / `El::anchored` overlay depends
+    /// on (either as its anchor target or as its `El::anchored_in` boundary).
+    fn collect_above_dep_targets(&self) -> Vec<usize> {
+        let nodes = &self.tree.nodes;
+        let key_index = self.tree.key_index_for(nodes, self.commit.commit_gen());
+        let exiting = |idx: usize| self.subtree_exiting(idx);
+        let mut deps = Vec::new();
+        let mut push_overlay = |ov: usize| {
+            let Some(a) = nodes[ov].above.as_ref() else { return };
+            if !a.backdrop
+                && let Some(j) = crate::runtime::anchor::anchor_index_live_in(nodes, key_index, ov, a, &exiting)
+            {
+                deps.push(j);
+            }
+            if nodes[ov].above_boundary.is_some()
+                && let Some(b) = crate::runtime::anchor::boundary_index_live(nodes, key_index, ov, &exiting)
+            {
+                deps.push(b);
+            }
+        };
+        if let Some(indices) = self.tree.fresh_input_indices() {
+            for &ov in &indices.above_overlays {
+                push_overlay(ov);
+            }
+            // `above_overlays` omits `El::anchored_backdrop` nodes; a backdrop still depends on
+            // its `El::anchored_in` boundary when set, and every resolved overlay is tracked in
+            // `last_anchor_targets`.
+            for id in self.paint.last_anchor_targets.keys() {
+                if let Some(&ov) = self.tree.node_index.get(id)
+                    && nodes[ov].above.as_ref().is_some_and(|a| a.backdrop)
+                    && nodes[ov].above_boundary.is_some()
+                {
+                    push_overlay(ov);
+                }
+            }
+        } else {
+            for (ov, m) in nodes.iter().enumerate() {
+                if m.above.is_some() {
+                    push_overlay(ov);
+                }
+            }
+        }
+        deps
+    }
+
     /// Records rigid-scroll slots for actively scrolling viewports right after `keep_end`.
     /// No-ops on idle frames and bails early as soon as any visible descendant leaves `safe`.
     pub(in crate::runtime::paint) fn record_scroll_slots(&mut self, vp: [f32; 4]) {
-        if !self.paint.keep.recording || self.reduced_motion || self.tree.has_sticky || self.tree.has_above
+        if !self.paint.keep.recording || self.reduced_motion
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
-            || self.paint.has_lifted_anchors() || self.scroll.scrolls.is_empty() || !self.scroll.requests.is_empty()
+            || self.scroll.scrolls.is_empty() || !self.scroll.requests.is_empty()
         {
             return;
         }
@@ -179,11 +225,13 @@ impl RuntimeCore {
         let k = &self.paint.keep;
         let store = self.scene.store();
         let has_active_tracks = store.active_len() > 0;
+        let mut above_deps: Option<Vec<usize>> = None;
         let mut recorded = Vec::new();
         for &v in &lists.scrolls {
             let vn = &self.tree.nodes[v];
             let Some(sp) = vn.scroll else { continue };
             if sp.stick_bottom || vn.virtual_list() || vn.scroll_edges.fade != 0.0
+                || vn.sticky.is_some() || vn.above.is_some() || self.paint.is_lifted_anchor(v)
                 || vn.vis.clip.is_some_and(|f| f != [0.0; 4])
                 || !vn.vis.cutouts.is_empty() || vn.vis.effect.is_some()
                 || vn.vis.backdrop_blur > 0.0 || vn.vis_flags.cache()
@@ -200,6 +248,10 @@ impl RuntimeCore {
             }
             let end = k.recs[v].end as usize;
             if end <= v + 1 || end > self.tree.nodes.len() { continue; }
+            if self.tree.has_above {
+                let deps = above_deps.get_or_insert_with(|| self.collect_above_dep_targets());
+                if deps.iter().any(|&dep| dep >= v && dep < end) { continue; }
+            }
             if k.cycles.track_slots.iter().any(|ts| ts.node >= v && ts.node < end) { continue; }
             let range_hit = |slice: &[usize]| slice.iter().any(|&idx| idx >= v && idx < end);
             if lists.on_scroll_offset.contains(&v) || lists.at_bottom.contains(&v)
@@ -227,19 +279,31 @@ impl RuntimeCore {
             {
                 continue;
             }
+            let extend_span = |span: &mut Option<(u32, u32)>, r: [u32; 2]| -> bool {
+                if r[0] == r[1] { return true; }
+                match span {
+                    None => { *span = Some((r[0], r[1])); true }
+                    Some((_, e)) if r[0] == *e => { *e = r[1]; true }
+                    Some(_) => false,
+                }
+            };
             let first = k.recs[v + 1];
-            let (mut ie, mut he, mut we, mut oe, mut hle, mut de) =
-                (first.inst[0], first.hits[0], first.wheel[0], first.overlay[0], first.help[0], first.drop[0]);
+            let mut ie = first.inst[0];
+            let (mut hs, mut ws, mut os, mut hls, mut ds) = (None, None, None, None, None);
             let (mut c, mut contiguous) = (v + 1, true);
             while c < end {
                 let cr = k.recs[c];
-                if !cr.keep || cr.inst[0] != ie || cr.hits[0] != he || cr.wheel[0] != we
-                    || cr.overlay[0] != oe || cr.help[0] != hle || cr.drop[0] != de || cr.end as usize <= c
+                if !cr.keep || cr.capture_slot != 0 || cr.inst[0] != ie || cr.end as usize <= c
+                    || !extend_span(&mut hs, cr.hits(&k.rec_extras))
+                    || !extend_span(&mut ws, cr.wheel(&k.rec_extras))
+                    || !extend_span(&mut os, cr.overlay(&k.rec_extras))
+                    || !extend_span(&mut hls, cr.help(&k.rec_extras))
+                    || !extend_span(&mut ds, cr.drop_hits(&k.rec_extras))
                 {
                     contiguous = false;
                     break;
                 }
-                (ie, he, we, oe, hle, de) = (cr.inst[1], cr.hits[1], cr.wheel[1], cr.overlay[1], cr.help[1], cr.drop[1]);
+                ie = cr.inst[1];
                 c = cr.end as usize;
             }
             if !contiguous || c != end { continue; }
@@ -265,7 +329,7 @@ impl RuntimeCore {
                 if m.scroll.is_some() || m.virtual_list() || m.looping.is_some()
                     || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
                     || m.sticky.is_some()
-                    || m.above.is_some() || m.matched.is_some() || m.vis_flags.raise() || m.input.is_some()
+                    || m.above.is_some() || m.matched.is_some() || m.vis_flags.raise() || self.paint.is_lifted_anchor(j) || m.input.is_some()
                     || !m.live.is_empty() || m.handlers.get().is_some_and(|h| h.drawn_rect.is_some() || h.reveal_caret.is_some())
                     || (axes_x && m.text_spec().is_some_and(|t| t.cold.has_nowrap_line_layout()))
                     || (has_active_tracks && store.is_animating(m.id, rune_motion::prop::OPACITY))
@@ -276,7 +340,7 @@ impl RuntimeCore {
                 if node_pointer_interactive(m) { has_pointer_interactive = true; }
                 agg_flags |= sr.flags & (INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE);
                 if !self.paint.seen[j] {
-                    if (sr.flags & SHIFT_OFF) == 0 { ok = false; break; }
+                    if (sr.flags & SHIFT_OFF) == 0 || (sr.flags & INNER_ROUND) != 0 { ok = false; break; }
                     let cb = sr.cull;
                     let (ol, or_, oa, ob) = (cb[2] < vis_vp[0] - SAFE_PAD, cb[0] > vis_vp[2] + SAFE_PAD, cb[3] < vis_vp[1] - SAFE_PAD, cb[1] > vis_vp[3] + SAFE_PAD);
                     if (axes_y && !axes_x && (ol || or_)) || (axes_x && !axes_y && (oa || ob)) { continue; }
@@ -289,12 +353,7 @@ impl RuntimeCore {
                     if (sr.flags & SHIFT_VIS) == 0 { ok = false; break; }
                     let has_kids = j + 1 < rec.end as usize;
                     let own_inst = if has_kids { rec.inst[0] != k.recs[j + 1].inst[0] } else { rec.inst[1] > rec.inst[0] };
-                    let own_hit = if has_kids {
-                        let c0 = k.recs[j + 1];
-                        rec.hits[0] != c0.hits[0] || rec.wheel[0] != c0.wheel[0] || rec.overlay[0] != c0.overlay[0] || rec.help[0] != c0.help[0] || rec.drop[0] != c0.drop[0]
-                    } else {
-                        rec.hits[1] > rec.hits[0] || rec.wheel[1] > rec.wheel[0] || rec.overlay[1] > rec.overlay[0] || rec.help[1] > rec.help[0] || rec.drop[1] > rec.drop[0]
-                    };
+                    let own_hit = rec.own_hit();
                     let transparent = !own_inst && !own_hit && m.text().is_none()
                         && m.vis.clip.is_none() && m.vis.clip_radius.is_none() && m.vis.clip_corners.is_none()
                         && m.vis.opacity >= 1.0 && m.vis.layer_opacity >= 1.0
@@ -323,11 +382,12 @@ impl RuntimeCore {
                 }
             }
             if !ok { continue; }
-            let hits_r = first.hits[0] as usize..he as usize;
-            let wheel_r = first.wheel[0] as usize..we as usize;
-            let overlay_r = first.overlay[0] as usize..oe as usize;
-            let help_r = first.help[0] as usize..hle as usize;
-            let drop_r = first.drop[0] as usize..de as usize;
+            let to_range = |sp: Option<(u32, u32)>| sp.map_or(0..0, |(a, b)| a as usize..b as usize);
+            let hits_r = to_range(hs);
+            let wheel_r = to_range(ws);
+            let overlay_r = to_range(os);
+            let help_r = to_range(hls);
+            let drop_r = to_range(ds);
             let painted_base = (!pow2).then(|| {
                 let mut group_rects = Vec::new();
                 if (agg_flags & INNER_HOVER) != 0 {
@@ -338,10 +398,16 @@ impl RuntimeCore {
                         }
                     }
                 }
+                let sticky_frame = if self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.nodes.len() {
+                    self.scroll.sticky_frame[v + 1..end].to_vec()
+                } else {
+                    Vec::new()
+                };
                 PaintedScrollBase {
                     v_inh: [vinh.dx, vinh.dy, vinh.rigid[0], vinh.rigid[1]],
                     drawn: self.paint.drawn[v + 1..end].iter().map(|d| [d[0], d[1]]).collect(),
                     inh: self.paint.inh_scratch[v + 1..end].iter().map(|h| [h.dx, h.dy, h.rigid[0], h.rigid[1]]).collect(),
+                    sticky_frame,
                     hits: self.hit.hits[hits_r.clone()].iter().map(|&(_, r)| r).collect(),
                     wheel: self.hit.wheel_hits[wheel_r.clone()].iter().map(|&(_, r)| r).collect(),
                     overlay: self.hit.overlay_hits[overlay_r.clone()].to_vec(),
@@ -371,7 +437,7 @@ impl RuntimeCore {
     pub(super) fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Vec<ScrollStep>, &'static str> {
         if (self.motion.anim_sources() & AnimSource::SCROLL) == 0 { return Ok(Vec::new()); }
         if self.paint.keep.cycles.scrolls.is_empty() || self.motion.rewind().is_some()
-            || self.tree.has_sticky || self.tree.has_above || !self.scroll.requests.is_empty()
+            || !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active() || self.pointer.touch_scroll().is_some()
             || self.pointer.captured() || self.edit.selectable.phase.dragging() || self.autoscroll_cursor().is_some()
         {
@@ -561,6 +627,7 @@ impl RuntimeCore {
                     for (_, r, _) in &mut self.hit.drop_hits[drop_r] { *r = shift_rect(*r, step.ddx, step.ddy); }
                 }
                 self.hit.invalidate_grids();
+                let update_sticky_frame = self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.nodes.len();
                 let mut layer_end = 0usize;
                 for (d, j) in (node + 1..end).enumerate() {
                     if has_layer && (self.paint.keep.shift[j].flags & SELF_LAYER) != 0 {
@@ -614,6 +681,20 @@ impl RuntimeCore {
                             else { let nc = self.paint.inh_cold.len() as u32 + 1; self.paint.inh_cold.push(cold); nc };
                     }
                     self.paint.inh_scratch[j] = h;
+                    if update_sticky_frame {
+                        if let Some(sf) = base.as_ref().and_then(|b| b.sticky_frame.get(d).copied()) {
+                            self.scroll.sticky_frame[j] = [
+                                sf[0], sf[1], sf[2] + step.total_ddy, sf[3] + step.total_ddy,
+                                sf[4], sf[5], sf[6] + step.total_ddx, sf[7] + step.total_ddx,
+                            ];
+                        } else {
+                            let sf = self.scroll.sticky_frame[j];
+                            self.scroll.sticky_frame[j] = [
+                                sf[0], sf[1], sf[2] + step.ddy, sf[3] + step.ddy,
+                                sf[4], sf[5], sf[6] + step.ddx, sf[7] + step.ddx,
+                            ];
+                        }
+                    }
                 }
                 let vh = &mut self.paint.inh_scratch[node];
                 if let Some(ref b) = base {

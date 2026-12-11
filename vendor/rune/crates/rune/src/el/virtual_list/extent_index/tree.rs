@@ -21,6 +21,7 @@ pub(super) fn normalize_extent(v: f64) -> f64 {
 }
 
 /// Checked addition for row counts so RLE runs and subtree summaries never wrap on 32-bit targets.
+#[track_caller]
 #[inline]
 pub(super) fn checked_count_add(a: usize, b: usize) -> usize {
     match a.checked_add(b) {
@@ -210,15 +211,16 @@ impl Node {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
             Self::Leaf { runs, gens, .. } => {
-                runs.capacity() * std::mem::size_of::<Run>() + gens.heap_bytes()
+                runs.capacity().saturating_mul(std::mem::size_of::<Run>()).saturating_add(gens.heap_bytes())
             }
             Self::Internal { children, .. } => {
-                children.capacity() * std::mem::size_of::<Node>()
-                    + children.iter().map(Self::heap_bytes).sum::<usize>()
+                children.iter().fold(
+                    children.capacity().saturating_mul(std::mem::size_of::<Node>()),
+                    |acc, child| acc.saturating_add(child.heap_bytes()),
+                )
             }
         }
     }
@@ -677,11 +679,17 @@ fn join_left(a: Node, b: Node) -> JoinPair {
     if children.is_empty() {
         return JoinPair::One(a);
     }
-    let first = children.remove(0);
+    let placeholder = Node::Leaf {
+        summary: Summary::ZERO,
+        runs: Vec::new(),
+        gens: LeafGens::Uniform(0),
+    };
+    let first = std::mem::replace(&mut children[0], placeholder);
     match join_left(a, first) {
-        JoinPair::One(m) => children.insert(0, m),
+        JoinPair::One(m) => children[0] = m,
         JoinPair::Two(l, r) => {
-            children.splice(0..0, [l, r]);
+            children[0] = r;
+            children.insert(0, l);
         }
     }
     split_or_wrap(height, children)

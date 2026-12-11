@@ -38,14 +38,14 @@ impl RuntimeCore {
         }
         self.time_scale = time_scale;
         if tx.commit.lands() { self.motion.clear_flights(); }
-        let scale = self.env.scale;
+        let (scale, tracing) = (self.env.scale, self.tracing());
         // Culling is not a model removal. Retire offscreen scene/growth state immediately;
         // re-entering historical rows mount settled and don't replay streaming words.
         let culled_any = !self.commit.virtual_culled.is_empty();
         if culled_any {
             scan::retire_virtual_culled(
                 &self.commit.virtual_culled, &self.tree.nodes, &self.tree.path_ids,
-                &mut self.scene, &mut self.motion.grows, &mut scratch.culled,
+                &mut self.scene, &mut self.motion.grows, &mut scratch.culled, tracing.then_some(&mut self.motion.landed),
             );
         }
         // A path reused by a non-virtual element is no longer a virtual list; drop its stale
@@ -105,10 +105,9 @@ impl RuntimeCore {
         // What this commit mounts or unmounts, and rows new to a growth stack, appear and go at
         // once when no input caused it (`Tx::unprompted`); what stays keeps its motion.
         let cut = instant || tx.unprompted;
-        if self.tracing() {
-            self.commit.note_commit_kind(tx.commit.trace_name(tx.unprompted));
-        }
+        if tracing { self.commit.note_commit_kind(tx.commit.trace_name(tx.unprompted)); }
         if tx.commit.snaps() && !first { self.commit.commit_why |= crate::runtime::CommitWhy::INSTANT; }
+        if self.commit.watch.cause == 0 || (tx.commit.snaps() && tx.commit != Commit::Unprompted && !first) { self.commit.note_a11y_commit_why(crate::runtime::CommitWhy::INSTANT); }
         // An instant change lands what it changes; motion an earlier change set going keeps on.
         let keeps_flights = tx.commit.snaps() && !tx.commit.lands() && !first && !concealing;
         self.scene.keep_flights(keeps_flights);
@@ -118,11 +117,7 @@ impl RuntimeCore {
         let anchor = self.host.resize_anchor;
         let anchor_unchanged = anchor == prev_anchor;
         self.host.committed_resize_anchor = anchor;
-        let fit_ride = if self.host.content_sizing.fits_height() && !self.host.native_overlay && self.host.page.is_none() {
-            anchor.vertical_fraction()
-        } else {
-            0.0
-        };
+        let fit_ride = if self.host.content_sizing.fits_height() && !self.host.native_overlay && self.host.page.is_none() { anchor.vertical_fraction() } else { 0.0 };
         let old_fit_offset = self.tree.nodes.first().map_or(0.0, |r| self.fit_anchor_offset_for(r.local.h, prev_anchor));
         let new_fit_offset = nodes.first().map_or(0.0, |r| self.fit_anchor_offset_for(r.local.h, anchor));
         let fit_shift = old_fit_offset - new_fit_offset;
@@ -132,10 +127,7 @@ impl RuntimeCore {
         let animated_holds = !instant && !tx.relayout && !tx.window_step;
         let holds = if scan::any_landing_hold_changing(&nodes, &self.scene, &next_summary, animated_holds, self.reduced_motion) {
             self.motion.landing_holds(&nodes, &self.tree.nodes, self.paint.seen(), &self.scene, animated_holds, self.reduced_motion, &mut held, &mut scratch.old_finder)
-        } else {
-            held.clear();
-            Vec::new()
-        };
+        } else { held.clear(); Vec::new() };
 
         // What drew nothing last frame has no exit to show (`unseen_presence.rs`).
         let any_gone = memo_reuse::any_outside_old_spans(
@@ -148,8 +140,8 @@ impl RuntimeCore {
             self.tree.nodes.iter().zip(&drew_nothing).filter(|&(_, &u)| u).map(|(n, _)| n.id).collect()
         };
 
-        let mut live_by_id = HashMap::default();
-        let mut exit_parents = HashSet::default();
+        let (mut live_by_id, mut exit_parents) = (std::mem::take(&mut scratch.live_by_id), std::mem::take(&mut scratch.exit_parents));
+        debug_assert!(live_by_id.is_empty() && exit_parents.is_empty());
         // Growth stacks: rows of a stack that existed before grow; a new stack mounts settled.
         if !next_summary.growth.is_empty() {
             self.apply_growth_stacks(
@@ -163,7 +155,11 @@ impl RuntimeCore {
         let mut time_scales = apply_scratch::take_cleared(&mut scratch.time_scales);
         if time_scaled { self.motion.sync_time_scales(&mut self.scene, &nodes, &mut time_scales, false); }
 
-        let can_skip_apply = !first && !tx.commit.lands() && !concealing && reduced_motion_unchanged && anchor_unchanged && !self.scene.tracing();
+        // Settling commits (`Commit::Settle`, `SettleKeepScroll`, `SettleAnimated`) are no-ops on
+        // resting, `Present`, non-entering nodes with unchanged geometry and visuals;
+        // `clean_apply_spans_with_summary` and `unchanged_node_resting` exclude entering,
+        // animating, fading, flying, looping and `ride_trailing` nodes so those still land.
+        let can_skip_apply = !first && !concealing && reduced_motion_unchanged && anchor_unchanged && !self.scene.tracing();
         if !scratch.entering_ids.is_empty() {
             scratch.entering_ids.retain(|&id| matches!(self.scene.phase(id), Some(p) if p != PresencePhase::Present));
         }
@@ -237,7 +233,7 @@ impl RuntimeCore {
                 None
             };
             let (has_parent_virtual, parent_uses_growth) = (parent_virtual.is_some(), parent_virtual.is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows));
-            if let Some(v) = parent_virtual && v.uses_growth_rows() { scene_rect.y -= v.taffy_before(); }
+            if let Some(v) = parent_virtual && v.uses_growth_rows() { scene_rect.y = v.scene_y(scene_rect.y); }
             if !live_by_id.is_empty() && let Some(&row) = live_by_id.get(&id) { live_row = Some((i, row)); }
             let shift = live_row.and_then(|(_, row)| row.shift);
             let riding = live_row.is_some_and(|(_, row)| row.ink && row.shift.is_some()) && !nodes[i].instant_changes();
@@ -254,11 +250,12 @@ impl RuntimeCore {
             }
             let is_virtual = has_virtuals && self.commit.virtuals.contains_key(nodes[i].path.as_str());
             let parent_id = nodes[i].parent().map(|p| nodes[p].id);
+            let node_motion = self.tree.tables.node_motion(&nodes[i]);
             let (spring_l, anim_l) = tx.motion.map_or_else(
-                || { let spring = nodes[i].motion; (spring, spring.into()) },
+                || (node_motion, node_motion.into()),
                 |m| (m.spring(), m.anim()),
             );
-            let spring_c = tx.color_motion.unwrap_or(nodes[i].motion);
+            let spring_c = tx.color_motion.unwrap_or(node_motion);
             // Text leads its background so theme crossfades never dip through zero contrast; a
             // colour change asked to land at once lands at once on text too.
             let spring_tc = if spring_c == Spring::NONE { spring_c } else { Spring::new((spring_c.duration * 0.5).max(0.1), spring_c.bounce) };
@@ -273,8 +270,10 @@ impl RuntimeCore {
             let live_growing = in_growth && self.motion.grows.get(&id).is_some_and(|g| g.moving());
             let cut_for_enter = if nodes[i].enter_in_instant { first || concealing || tx.commit.lands() || (tx.unprompted && !live_growing) }
                 else if live_growing { first || concealing || (tx.commit.snaps() && tx.commit != Commit::Unprompted) } else { cut };
-            let enters_at_once = cut_for_enter || (nodes[i].parent().is_some_and(|p| nodes[p].instant_changes()) && nodes[i].instant_changes());
-            let lands = instant || nodes[i].instant_changes();
+            let hidden_snap = nodes[i].hidden() || old.is_some_and(|o| self.tree.nodes[o].hidden());
+            let instant_child_enter = nodes[i].parent().is_some_and(|p| nodes[p].instant_changes()) && nodes[i].instant_changes();
+            let enters_at_once = cut_for_enter || hidden_snap || instant_child_enter;
+            let lands = instant || nodes[i].instant_changes() || hidden_snap;
             let layout_instant = lands || row_like || tx.relayout || is_virtual
                 || (!self.tree.aspect_snap.is_empty() && self.tree.aspect_snap.contains(&id));
 
@@ -284,7 +283,7 @@ impl RuntimeCore {
                 self.reenter_unseen_row(&nodes, i, &unseen_ids);
                 if self.scene.phase(id) != Some(PresencePhase::Present) { scratch.entering_ids.insert(id); }
             }
-            if let Some((key, _)) = &nodes[i].matched {
+            if !nodes[i].hidden() && let Some((key, _)) = &nodes[i].matched {
                 arrivals.push((key.clone(), i, !was_present || was_exiting));
             }
             if !was_present || was_exiting {
@@ -315,7 +314,9 @@ impl RuntimeCore {
                     && nodes[i].transition.as_ref().is_none_or(|t| t.insertion == rune_motion::Effect::IDENTITY)
                     && !was_exiting
                     && !self.reduced_motion;
-                let mount = if enters_at_once || nodes[i].instant_entrances() || nodes[i].virtual_mount() || quiet_row || self.enters_unseen(&nodes, &unseen, i) { Mount::Initial } else { Mount::Animated };
+                let enters_unseen = self.mounts_unseen(&nodes, &unseen, i);
+                let mount = if enters_at_once || nodes[i].instant_entrances() || nodes[i].virtual_mount() || quiet_row || enters_unseen { Mount::Initial } else { Mount::Animated };
+                if tracing && !first && (enters_unseen || instant_child_enter) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
                 exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
                 self.scene.insert_delayed(id, spec, mount, nodes[i].vis.enter_delay);
                 if self.scene.phase(id) != Some(PresencePhase::Present) { scratch.entering_ids.insert(id); }
@@ -341,7 +342,6 @@ impl RuntimeCore {
                 && landing.contains(&id)
                 && self.motion.flying.iter().any(|f| f.0 == id && (f.1 != nodes[i].local || nodes[i].parent().is_some_and(|p| slid.get(p).copied().unwrap_or(false))))
             {
-                let tracing = self.tracing();
                 self.motion.land_flight(&mut self.scene, id, tracing);
                 landed = true;
             }
@@ -372,7 +372,7 @@ impl RuntimeCore {
                     && !tx.commit.lands()
                     && !first
                     && !self.reduced_motion;
-                let layout_anim = if out_of_sight || held.get(i).copied().unwrap_or(false) || unkeyed_snap.get(i).copied().unwrap_or(false) {
+                let layout_anim = if out_of_sight || hidden_snap || held.get(i).copied().unwrap_or(false) || unkeyed_snap.get(i).copied().unwrap_or(false) {
                     LayoutAnim::INSTANT
                 } else if stack_row && (!lands || horiz_stream) && !tx.relayout && !follows_window {
                     // Growth and virtual windows own a row's vertical place; its horizontal place
@@ -490,11 +490,13 @@ impl RuntimeCore {
                         if parent_dh.is_empty() { parent_dh.resize(nodes.len(), 0.0); }
                         parent_dh[i] = scene_rect.h - prev.h;
                     }
+                    if tracing && !first && (out_of_sight || nodes[i].instant_changes()) { self.note_landed_frame(id, scene_rect, frame_anim); }
                     self.scene.set_frame(id, scene_rect, frame_anim);
                 }
-                let quiet = (lands && !riding) || out_of_sight;
+                let quiet = (lands && !riding) || out_of_sight || hidden_snap;
                 let joins = live_row.is_some_and(|(_, row)| row.joins) && !nodes[i].instant_changes();
-                self.set_or_anim(id, prop::RADIUS, Corners(nodes[i].vis.radii()), spring_l, (lands && !riding && !joins) || out_of_sight);
+                if tracing && !first && (out_of_sight || nodes[i].instant_changes()) { self.note_landed_visuals(&nodes[i], out_of_sight, riding, joins); }
+                self.set_or_anim(id, prop::RADIUS, Corners(nodes[i].vis.radii()), spring_l, (lands && !riding && !joins) || out_of_sight || hidden_snap);
                 if nodes[i].live.iter().any(|b| b.property == crate::live::Property::Opacity) {
                     // The live source owns this property, including across unrelated commits.
                 } else if !quiet && let Some(&anim) = nodes[i].opacity_motion.as_deref() {
@@ -508,7 +510,9 @@ impl RuntimeCore {
                     self.set_or_anim(id, prop::OPACITY, nodes[i].vis.opacity, spring_l, quiet);
                 }
             }
-            let rest_quiet = (lands && !riding) || !was_present || was_exiting || self.reduced_motion;
+            if old.is_some_and(|o| !self.tree.nodes[o].is_moved_stub() && self.tree.nodes[o].vis.origin != nodes[i].vis.origin) { exits::cancel_origin_springs(&mut self.scene, id); }
+            let rest_base_quiet = (lands && !riding) || hidden_snap || !was_present || was_exiting;
+            let rest_quiet = rest_base_quiet || self.reduced_motion;
             let shift = nodes[i].vis.offset;
             if !slid.is_empty() && nodes[i].parent().is_some_and(|p| slid[p]) { slid[i] = true; }
             // A moving sequence plays on top of `El::offset` and `El::rotate`; between plays they
@@ -522,13 +526,18 @@ impl RuntimeCore {
             let sequence_playing = sequence_rest.is_some()
                 && !self.reduced_motion
                 && self.motion.loop_active(id, self.scene.store().node_time(id));
+            if tracing && !first && was_present && !was_exiting && nodes[i].instant_changes() && !riding { self.note_landed_transforms(&nodes[i], sequence_rest.map(|b| (b.translate, b.rotate)), sequence_playing, reorder_jump); }
             if (nodes[i].looping.is_none() || (sequence_rest.is_some() && !sequence_playing)) && !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Offset)
                 && (shift != [0.0; 2] || reorder_jump != 0.0 || (was_present && self.scene.store().has(id, prop::OFFSET)))
             {
                 let lift = sequence_rest.map_or([0.0; 2], |b| b.translate);
                 let to = rune_motion::Vec2::new(shift[0] + lift[0], shift[1] + lift[1]);
                 if rest_quiet && reorder_jump == 0.0 {
-                    self.scene.set(id, prop::OFFSET, to);
+                    if rest_base_quiet {
+                        self.scene.set(id, prop::OFFSET, to);
+                    } else {
+                        self.set_or_complete_reduced(id, prop::OFFSET, to, rune_motion::Vec2::ZERO, nodes[i].vis.offset_motion.as_deref().copied());
+                    }
                 } else if self.scene.store().target(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO) != to {
                     if row_jump != 0.0 {
                         // The row starts from where it was drawn: a reordered row that drops its
@@ -570,7 +579,7 @@ impl RuntimeCore {
                 let anim = motion.unwrap_or_else(|| spring_l.into());
                 let starting = !rest_quiet && anim.curve != rune_motion::Curve::Instant
                     && self.scene.store().target(id, P_SCALE) != Some(k);
-                self.snap_or_animate(id, P_SCALE, k, rest_quiet, 1.0, motion, spring_l);
+                self.snap_or_animate(id, P_SCALE, k, rest_base_quiet, 1.0, motion, spring_l);
                 if starting && !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Scale) {
                     let target = self.scene.store().target(id, P_SCALE).unwrap_or(k);
                     self.paint.record_static_scale_target(id, target);
@@ -581,21 +590,23 @@ impl RuntimeCore {
                 && !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Rotation)
                 && (turn != 0.0 || (was_present && self.scene.store().has(id, prop::ROTATION)))
             {
-                self.snap_or_animate(id, prop::ROTATION, turn, rest_quiet, 0.0, nodes[i].vis.rotate_motion.as_deref().copied(), spring_l);
+                self.snap_or_animate(id, prop::ROTATION, turn, rest_base_quiet, 0.0, nodes[i].vis.rotate_motion.as_deref().copied(), spring_l);
             }
             let ry = nodes[i].vis.rotate_y;
             if !nodes[i].live.iter().any(|b| b.property == crate::live::Property::RotateY)
                 && (ry != 0.0 || (was_present && self.scene.store().has(id, P_ROTATE_Y)))
             {
-                self.snap_or_animate(id, P_ROTATE_Y, ry, rest_quiet, 0.0, nodes[i].vis.rotate_y_motion.as_deref().copied(), spring_l);
+                self.snap_or_animate(id, P_ROTATE_Y, ry, rest_base_quiet, 0.0, nodes[i].vis.rotate_y_motion.as_deref().copied(), spring_l);
             }
             // A joined row's neighbour only rounds its corner (above); its paint lands with the commit.
-            let (instant, vis) = ((instant && !riding) || self.enters_unseen(&nodes, &unseen, i), &nodes[i].vis);
+            let (instant, vis) = ((instant && !riding) || hidden_snap || self.enters_unseen(&nodes, &unseen, i), &nodes[i].vis);
             if !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Blur)
                 && (vis.blur != 0.0 || (was_present && self.scene.store().has(id, prop::BLUR)))
             {
                 if !instant && was_present && let Some(&anim) = vis.blur_motion.as_deref() {
-                    self.scene.animate(id, prop::BLUR, vis.blur, anim);
+                    if self.scene.store().target(id, prop::BLUR).or_else(|| self.scene.get(id, prop::BLUR)) != Some(vis.blur) {
+                        self.scene.animate(id, prop::BLUR, vis.blur, anim);
+                    }
                 } else { self.set_or_anim(id, prop::BLUR, vis.blur, spring_l, instant || !was_present); }
             }
             let (prev_fill, prev_border, prev_text, prev_hover, prev_press, prev_cold) = match paint_tracks::prev_node(&self.tree.nodes, &nodes, old, i) {
@@ -636,9 +647,9 @@ impl RuntimeCore {
             if vis.press().a > 0.0 || prev_press.is_some_and(|p| p.a > 0.0) || (instant && was_present && self.scene.store().has(id, P_PRESS_C)) {
                 paint_tracks::commit_paint(&mut self.scene, id, P_PRESS_C, prev_press, vis.press(), spring_c, instant);
             }
-            if !vis.cold.is_empty() || prev_cold {
-                paint_tracks::commit_cold_paint(&mut self.scene, &self.tree.nodes, id, vis, old, live_colors, spring_c, spring_l, instant);
-            }
+            if (!vis.cold.is_empty() || prev_cold || self.motion.has_retreating_shadows(id))
+                && paint_tracks::commit_cold_paint(&mut self.scene, &mut self.motion.retreating_shadows, &self.tree.nodes, id, vis, old, live_colors, spring_c, spring_l, instant, self.reduced_motion)
+            { self.paint.record_moved([id]); }
 
             // Streaming word reveal.
             if let Some(spec) = &nodes[i].text()
@@ -647,23 +658,27 @@ impl RuntimeCore {
                 let content = spec.display_str(nodes[i].input.as_deref());
                 let now = if time_scaled { self.scene.store().node_time(id) } else { now };
                 let fade = if self.reduced_motion { spec.reveal.min(0.15) } else { spec.reveal };
-                let snapped = (tx.commit.snaps() && !matches!(tx.commit, Commit::Unprompted)) || first || concealing || self.enters_unseen(&nodes, &unseen, i);
+                let snapped = (tx.commit.snaps() && !matches!(tx.commit, Commit::Unprompted)) || first || concealing || hidden_snap || self.enters_unseen(&nodes, &unseen, i);
                 self.motion.commit_reveal(id, content, fade, spec.reveal_unit, now, time_scaled, was_present, snapped, tx.unprompted, nodes[i].virtual_mount(), self.reduced_motion);
             }
         }
 
         if !arrivals.is_empty() || self.motion.has_matched() {
             let old_root_dy = if self.host.page.is_some() { -self.page_offset() } else { old_fit_offset };
-            self.motion.match_elements(&self.tree, &self.paint, &mut self.scene, &mut self.commit, &nodes, &arrivals, tx, instant, self.reduced_motion, old_root_dy);
+            self.motion.match_elements(&self.tree, &self.paint, &mut self.scene, &mut self.commit, &nodes, &arrivals, tx, instant, self.reduced_motion, old_root_dy, self.env.scale);
         }
         arrivals.clear();
         if self.motion.launches().pending() {
-            let tracing = self.tracing();
             self.motion.launch_elements(&self.tree, &self.paint, &mut self.scene, &nodes, tx, instant, now, self.env.scale, self.reduced_motion, tracing);
         }
 
         // Scroll viewports: a new sticky viewport opens at the end.
         scan::sync_scroll_viewports(&mut self.scroll.scrolls, &nodes, &next_summary.scroll, &concealed, self.viewport, tx);
+        if let Some(ts) = self.pointer.touch_scroll()
+            && next_summary.scroll.iter().any(|&si| nodes[si].id == ts.id() && nodes[si].hidden())
+        {
+            *self.pointer.touch_scroll_mut() = None;
+        }
 
         scratch.old_finder.reset();
         // Removed nodes stay mounted in `Scene` until their exit transition settles at opacity 0.
@@ -671,11 +686,11 @@ impl RuntimeCore {
         let mut old_nodes = std::mem::take(&mut self.tree.nodes);
         self.tree.nodes_changed();
         exits::carry_live_bindings(&self.tree.node_index, &mut self.scene, &mut nodes, &old_nodes, &memo_reused, &mut scratch.moved_spans, tx);
-        scan::carry_versioned_shapes(&self.tree.versioned_shape_nodes, &old_nodes, &nodes, &self.tree.node_index);
         let old_present_len = self.commit.memo.present_len.min(old_nodes.len());
         if !first && self.commit.reuse.scale == self.env.scale && self.commit.reuse.window_size == self.cx_window_size() && self.commit.reuse.srgb == Some(self.paint.srgb_blend()) {
             keep_epoch::preserve_unchanged_epochs(&old_nodes[..old_present_len], &mut nodes[..present_len], &memo_reused, &mut scratch.moved_spans, &self.tree.node_index, &scratch.released_layouts, &self.text);
         }
+        scan::carry_versioned_shapes(&self.tree.versioned_shape_nodes, &old_nodes, &nodes, &self.tree.node_index, &mut self.paint);
         let layer_order_structurally_same = scan::layer_order_unchanged(
             &old_nodes, &nodes, &memo_reused, scratch.layer_order_guard, self.paint.layer_order_gen(),
             prev_summary_valid, any_gone, !self.motion.flying.is_empty(), landed, self.scroll.requests.has_keeps(),
@@ -683,15 +698,16 @@ impl RuntimeCore {
         );
         scratch.released_layouts.clear();
         if !any_gone {
-            old_nodes = apply_scratch::clear_old_nodes(old_nodes, &memo_reused, &mut scratch.moved_spans);
+            self.tree.exit_slots.clear(); old_nodes = apply_scratch::clear_old_nodes(old_nodes, &memo_reused, &mut scratch.moved_spans);
         } else {
             let mut pruned = apply_scratch::take_cleared(&mut scratch.pruned);
             exits::retire_removed_nodes(
-                &mut self.tree.node_index, &mut self.scene, &taffy, &self.commit.virtuals, &self.motion.flying,
-                &mut self.text, self.env.scale, self.reduced_motion,
+                &mut self.tree.node_index, &mut self.tree.exit_slots, &self.tree.tables, &mut self.scene, &taffy, &self.commit.virtuals, &self.motion.flying,
+                &mut self.text, self.env.scale, self.reduced_motion, self.tree.has_sticky || next_summary.flags.has_sticky() || self.scroll.holding(),
                 &mut nodes, &mut old_nodes, old_present_len, present_len, tx, instant, &drew_nothing, &exit_parents, &mut scratch, &mut pruned,
+                tracing.then_some(&mut self.motion.landed),
             );
-            for old in &pruned { self.hover_pruned(old); }
+            for old in &pruned { self.hover_pruned(old); self.motion.retreating_shadows.remove(&old.id); }
             pruned.clear();
             scratch.pruned = pruned;
         }
@@ -705,7 +721,8 @@ impl RuntimeCore {
         }
         (scratch.concealed, scratch.time_scales, scratch.arrivals, scratch.mounted) = (concealed, time_scales, arrivals, mounted);
         (scratch.slid, scratch.top_moved, scratch.rides_y, scratch.parent_dh) = (slid, top_moved, rides_y, parent_dh);
-        (scratch.held, scratch.unkeyed_snap, scratch.has_revealed, scratch.unseen.unseen) = (held, unkeyed_snap, next_has_revealed, unseen);
+        live_by_id.clear(); exit_parents.clear();
+        (scratch.held, scratch.unkeyed_snap, scratch.has_revealed, scratch.unseen.unseen, scratch.live_by_id, scratch.exit_parents) = (held, unkeyed_snap, next_has_revealed, unseen, live_by_id, exit_parents);
         self.tree.nodes = nodes;
         next_summary.mark_valid(self.tree.nodes_gen(), present_len, self.tree.nodes.len(), self.tree.nodes.as_ptr() as usize);
         scratch.next_summary = std::mem::take(&mut scratch.prev_summary);
@@ -716,29 +733,21 @@ impl RuntimeCore {
         if self.commit.retained.is_active() || kind == relayout::CommitKind::Retained {
             let env_stamp = self.retained_env_stamp();
             match kind {
-                relayout::CommitKind::Rebuild => {
-                    self.commit.retained.commit_staged(&self.tree.nodes[..present_len], self.frame.live.waker(), env_stamp);
-                }
+                relayout::CommitKind::Rebuild => self.commit.retained.commit_staged(&self.tree.nodes[..present_len], self.frame.live.waker(), env_stamp),
                 relayout::CommitKind::Retained => {
                     self.commit.retained.stats.splices = self.commit.retained.stats.splices.saturating_add(1);
                     self.commit.retained.stats.regions_rebuilt = self.commit.retained.stats.regions_rebuilt.saturating_add(retained_rebuilt);
-                    self.commit.retained.commit_splice(
-                        &self.tree.nodes[..present_len],
-                        env_stamp,
-                        #[cfg(debug_assertions)]
-                        retained_snapshots,
-                    );
+                    self.commit.retained.commit_splice(&self.tree.nodes[..present_len], env_stamp, #[cfg(debug_assertions)] retained_snapshots);
                 }
-                relayout::CommitKind::Relayout => {
-                    self.commit.retained.update_env_stamp(env_stamp);
-                }
-                relayout::CommitKind::Remount => {}
+                relayout::CommitKind::Relayout => self.commit.retained.update_env_stamp(env_stamp),
+                relayout::CommitKind::Remount => self.commit.retained.refresh_global_node_flags(&self.tree.nodes[..present_len]),
             }
         }
         skip_spans.clear();
         self.commit.memo.skip_scratch = skip_spans;
         self.find_app_root();
         self.commit.commit_gen = self.commit.commit_gen.wrapping_add(1);
+        self.sync_virtual_scroll_owners(present_len);
         let any_loop = self.prune_detached_tables_from_summary(true, present_len);
         self.sync_layer_paint_order(present_len, landed, layer_order_structurally_same);
         self.refresh_modal_index();
@@ -746,7 +755,7 @@ impl RuntimeCore {
         self.subscribe_live();
         if let Some(path) = rebound_press { self.pointer.rebind_press_path(&path); }
         let modal_cb = self.sync_modals(app);
-        self.sync_held_drag();
+        self.sync_held_drag(app);
         let follows_cb = self.sync_follows(app);
         self.motion.sync_loops(&self.tree.nodes, &self.scene, self.t, self.clock, self.time_scale, time_scaled, any_loop, tx.commit.lands() || self.reduced_motion);
         taffy.compact_if_sparse(|me, slot| self.tree.nodes[me as usize].taffy = slot);
@@ -769,20 +778,11 @@ impl RuntimeCore {
         modal_cb || follows_cb || self.kbd.focus_request.is_some()
     }
 
-    /// Sets `prop` to `to` when `quiet`, or animates it from `identity` when its target changed.
-    #[allow(clippy::too_many_arguments)]
-    fn snap_or_animate<T: rune_motion::Animatable + PartialEq>(
-        &mut self, id: NodeId, prop: Prop<T>, to: T, quiet: bool, identity: T, motion: Option<Anim>, spring: Spring,
-    ) {
-        if quiet {
-            self.scene.set(id, prop, to);
-        } else if self.scene.store().target(id, prop) != Some(to) {
-            if !self.scene.store().has(id, prop) { self.scene.set(id, prop, identity); }
-            self.scene.animate(id, prop, to, motion.unwrap_or_else(|| spring.into()));
-        }
-    }
 }
 
 #[cfg(test)]
 #[path = "apply_fast_tests.rs"]
 mod fast_tests;
+#[cfg(test)]
+#[path = "settle_overscan_tests.rs"]
+mod settle_overscan_tests;

@@ -7,6 +7,7 @@ pub(in crate::runtime) mod shape_patch;
 mod text;
 
 pub(in crate::runtime) use text::GradientGlyphCache;
+pub(in crate::runtime::paint) use text::TextLeaf;
 
 use super::*;
 
@@ -32,8 +33,9 @@ pub(in crate::runtime) struct LeafBox {
     pub snaps: bool,
     pub radii: [f32; 4],
     pub sc: f32,
-    /// Keep vector shape stroke widths at window scale `s` instead of `sc * s`.
-    pub non_scaling_strokes: bool,
+    /// Scale factor for vector shape stroke widths (`sc` normally, or the target DPI ratio
+    /// `scale_ratio` under `El::non_scaling_strokes` so strokes stay in screen units).
+    pub stroke_sc: f32,
     pub o: f32,
     pub draw: f32,
     pub clip: [f32; 4],
@@ -105,7 +107,7 @@ impl RuntimeCore {
         // A terminal's cell grid paints its rows itself (`grid.rs`).
         if let Some(g) = self.tree.nodes[i].vis.grid.as_deref() {
             let grid_s = if b.sc == 1.0 { s } else { s * b.sc };
-            self.paint.paint_grid(node_id, self.tree.nodes[i].flow, grid_s, g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
+            self.paint.paint_grid(node_id, self.tree.nodes[i].flow(), grid_s, g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
         }
         self.fill_visible_by_line(i, b.r, b.exact_off, b.sc, b.cover, b.scale_motion, b.rest, b.moving_to_one, b.gliding, b.shown);
         let group = group_lit(&self.scene, &self.tree.nodes[i], b.group);

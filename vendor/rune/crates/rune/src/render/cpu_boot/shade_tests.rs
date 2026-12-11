@@ -822,7 +822,7 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
     let tint = crate::color::Color { r: 0.2, g: 0.75, b: 0.95, a: 0.9 }.premul_srgb(1.0);
     let instances = [
         // Fractional origin and extent (mirroring 188.33 pt @ 3x waterfall tile geometry):
-        // hits hardware single-tap textureSampleLevel without integer alignment.
+        // sRGB-encoded bilinear clamped to the slot's own texels without integer alignment.
         Instance {
             rect: [4.25, 4.75, 23.75, 23.5],
             radii: [3.0; 4],
@@ -834,7 +834,7 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
             fade: [0; 4],
         },
         // Tinted straight-alpha mask at fractional origin/extent: hits hardware textureSampleLevel
-        // and skips image_encode entirely.
+        // for linear alpha interpolation without sRGB encoding.
         Instance {
             rect: [34.5, 6.25, 24.25, 22.75],
             radii: [0.0; 4],
@@ -845,7 +845,7 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
             clip: NO_CLIP,
             fade: [0; 4],
         },
-        // Premultiplied Extend wrap mode: hits hardware textureSampleLevel clamped to slot edges.
+        // Premultiplied Extend wrap mode: sRGB-encoded bilinear clamped to slot edges.
         Instance {
             rect: [64.0, 6.0, 26.0, 26.0],
             radii: [0.0; 4],
@@ -888,4 +888,49 @@ fn premultiplied_and_tinted_bilinear_fractional_rects_match_gpu_without_atlas_bl
     let d = drift(Pixels::bgra(&cpu_px, w, h, w as usize * 4), Pixels::bgra(&gpu_px, w, h, w as usize * 4));
     assert_eq!(d.over_two, 0, "fractional premul/tint CPU/GPU drift: {d:?}");
     assert!(d.max <= 2, "fractional premul/tint CPU/GPU max diff > 2: {d:?}");
+}
+
+#[test]
+fn clip_alpha_rejects_empty_and_inverted_fractional_clips() {
+    use crate::render::{KIND_RECT, pack_fade};
+
+    let make = |clip: [f32; 4], soft: bool, rounded: bool| {
+        let mut inst = Instance {
+            rect: [0.0, 0.0, 64.0, 64.0],
+            radii: [0.0; 4],
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip,
+            fade: [0; 4],
+        };
+        if soft {
+            inst.fade = pack_fade([4.0; 4], clip, clip);
+        }
+        if rounded {
+            inst.round_clip_corners([6.0; 4]);
+        }
+        Clip::of(&inst)
+    };
+
+    for clip in [
+        [10.4, 20.4, 10.4, 20.4],
+        [10.4, 20.6, 10.4, 50.0],
+        [10.6, 20.4, 10.4, 50.0],
+    ] {
+        for (soft, rounded) in [(false, false), (true, false), (false, true)] {
+            let c = make(clip, soft, rounded);
+            for p in [[10.4, 20.4], [10.5, 20.5], [10.5, 30.5]] {
+                assert_eq!(
+                    c.alpha(p),
+                    0.0,
+                    "empty/inverted clip {clip:?} (soft={soft}, rounded={rounded}) must have 0 alpha at {p:?}"
+                );
+            }
+        }
+    }
+
+    let sub = make([10.4, 20.4, 10.6, 20.6], false, false);
+    assert!(sub.alpha([10.5, 20.5]) > 0.0, "non-empty subpixel clip must retain positive coverage");
 }

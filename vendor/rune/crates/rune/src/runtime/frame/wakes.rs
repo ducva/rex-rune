@@ -10,6 +10,16 @@ impl RuntimeCore {
         self.wall_start.map_or(self.clock, |t| t.elapsed().as_secs_f64())
     }
 
+    /// Clock seconds stamped on memo entries as they go cold, for native age expiry on
+    /// `RestEffect::TrimUnused`; `NaN` (never stamped) on `wasm32`, which has no such sweep.
+    #[inline]
+    pub(in crate::runtime) fn memo_cold_clock(&self) -> f64 {
+        #[cfg(target_arch = "wasm32")]
+        return f64::NAN;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.now_clock()
+    }
+
     /// Clock seconds of the live input event currently being dispatched (on macOS, the hardware
     /// `NSEvent.timestamp()` mapped onto `wall_start` via `crate::input::time::current()`),
     /// falling back to [`Self::now_clock`] when no native event timestamp or wall clock is active.
@@ -70,6 +80,9 @@ impl RuntimeCore {
             if scale_changed {
                 self.motion.clear_flights();
                 self.commit.step_feedback(layout_read::FeedbackEvent::Reopened);
+                if self.env.scale > 0.0 {
+                    self.purge_stale_scale_masks();
+                }
             }
             self.viewport = viewport;
             self.env.scale = scale;
@@ -77,6 +90,21 @@ impl RuntimeCore {
             self.commit.relayout = true;
         }
         changed
+    }
+
+    /// Purges stale-scale glyph/icon masks and quad caches when `env.scale` changes (display DPI
+    /// move or [`Cx::zoom`]), preserving GPU sparse backing on live GPU windows so new-scale
+    /// glyphs pack cleanly onto page 0 without allocating flat CPU page shadows.
+    fn purge_stale_scale_masks(&mut self) {
+        self.paint.fast.invalidate_idle();
+        self.paint.text_quads.clear();
+        self.paint.gradient_glyphs.clear();
+        if self.text.has_masks() {
+            self.text.release_masks_keeping_backing();
+        } else {
+            self.text.atlas.resident_caches.clear();
+            self.text.atlas.resident_cache_tiles.clear();
+        }
     }
 
     /// Queue a native focus transition. Repeated notifications do not repeat the callback.
@@ -161,6 +189,7 @@ impl RuntimeCore {
     /// `keys_queued` to deliver them.
     pub(crate) fn keys_lost(&mut self) {
         self.cancel_pending_keymap();
+        self.cancel_pending_pastes();
         if std::mem::replace(&mut self.kbd.keys_lost, true) { return; }
         self.physical_input(crate::PhysicalInput::FocusLost);
     }
@@ -273,9 +302,11 @@ impl RuntimeCore {
         next_frame_wake.into_iter()
             .chain(self.pointer.touch_hold_deadline())
             .chain(self.pointer.mouse_long_press_deadline())
+            .chain(self.pointer.gesture_arena_deadline())
             .chain(self.pointer.help_wake_deadline(self.clock))
             .chain(self.pointer.press_repeat_deadline())
             .chain(self.kbd.keymap.pending_deadline())
+            .chain(self.edit.paste_queue.pending_deadline())
             .min_by(f64::total_cmp)
     }
 

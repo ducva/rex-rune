@@ -14,6 +14,7 @@ use super::HeadlessWake;
 use super::app::{HeadlessApp, HeadlessRenderArgs};
 use super::windows::{HostedWindow, OpenedGuard, WindowChanges};
 
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 struct OverlayHeadlessApp {
     overlay: HeadlessOverlay,
 }
@@ -71,6 +72,7 @@ impl HostedWindow {
     /// (`--window <overlay>`), the overlay starts shown unless its handle queued a hide, and
     /// `--size` sets the virtual display against which its placement resolves.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
     pub(crate) fn from_overlay(
         host: OverlayHost,
         args: &Args,
@@ -215,8 +217,17 @@ impl HostedWindow {
     }
 }
 
+/// `StartError::Headless("<path>: <io error>")`, outlined off the standalone entrypoint.
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+fn io_error(path: &std::path::Path, e: &std::io::Error) -> StartError {
+    StartError::Headless(format!("{}: {e}", path.display()))
+}
+
 /// Standalone headless entrypoint for a single selected overlay (used for `--list-scenes`,
 /// `--list-stories`, or single-overlay direct invocation).
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 pub(crate) fn headless_overlay_standalone(
     host: OverlayHost,
     args: Args,
@@ -228,10 +239,10 @@ pub(crate) fn headless_overlay_standalone(
         if let Some(path) = path {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)
-                    .map_err(|e| StartError::Headless(format!("{}: {e}", parent.display())))?;
+                    .map_err(|e| io_error(parent, &e))?;
             }
             std::fs::write(path, text)
-                .map_err(|e| StartError::Headless(format!("{}: {e}", path.display())))?;
+                .map_err(|e| io_error(path, &e))?;
         } else {
             println!("{text}");
         }

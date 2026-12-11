@@ -139,6 +139,19 @@ impl InCanvasManager {
         self.interaction.is_active() || self.pointer_capture.is_some() || self.hovered.is_some()
     }
 
+    /// Appends interactive bounds for all visible non-click-through in-canvas windows and overlays
+    /// into `out` (`[x0, y0, x1, y1, ...]`) and returns `true` when any active chrome or content
+    /// capture requires keeping the host canvas in `pointer-events: auto`.
+    pub(crate) fn collect_click_through(&self, out: &mut Vec<f32>) -> bool {
+        let mut capture = self.interaction.is_active() || self.pointer_capture.is_some();
+        for &idx in &self.z_order {
+            if let Some(slot) = self.slots.get(idx).and_then(Option::as_ref) {
+                capture |= slot.collect_click_through(out);
+            }
+        }
+        capture
+    }
+
     #[inline]
     pub(crate) fn primary_should_have_focus(&self) -> bool {
         self.host_focused && self.focused.is_none()
@@ -552,11 +565,12 @@ impl InCanvasManager {
         }
     }
 
-    /// Steps every visible in-canvas window and overlay runtime by `dt` seconds.
+    /// Steps every visible in-canvas window and overlay runtime by `dt` seconds. Like the chrome and
+    /// present walks below, it borrows `z_order` beside the disjoint `slots` field rather than
+    /// cloning the order every frame.
     pub(crate) fn step_all(&mut self, dt: f64) -> StepSummary {
         let mut summary = StepSummary::default();
-        let order: Vec<usize> = self.z_order.clone();
-        for idx in order {
+        for &idx in &self.z_order {
             let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
                 continue;
             };
@@ -598,8 +612,7 @@ impl InCanvasManager {
         let host_focused = self.host_focused;
         let close_hovered = self.close_hovered;
         let close_pressed = self.interaction.close_pressed_slot();
-        let order: Vec<usize> = self.z_order.clone();
-        for idx in order {
+        for &idx in &self.z_order {
             let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
                 continue;
             };
@@ -638,8 +651,7 @@ impl InCanvasManager {
         let scale = self.scale;
         let mut ready = Vec::new();
         let mut any_visible = false;
-        let order: Vec<usize> = self.z_order.clone();
-        for idx in order {
+        for &idx in &self.z_order {
             let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
                 continue;
             };

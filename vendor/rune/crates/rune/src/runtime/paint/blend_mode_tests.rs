@@ -107,10 +107,11 @@ fn eval_wgpu_blend_state(state: wgpu::BlendState, src: [f32; 4], dst: [f32; 4]) 
 
 #[test]
 fn size_invariants_preserved() {
-    assert_eq!(size_of::<El>(), 192, "El must remain strictly 192 bytes");
+    assert_eq!(size_of::<El>(), 160, "El must remain strictly 160 bytes");
     assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", size_of::<Tx>());
-    assert_eq!(size_of::<Node>(), 192, "Node must remain strictly 192 bytes");
-    assert_eq!(size_of::<Visual>(), 40, "Visual must remain strictly 40 bytes");
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert_eq!(size_of::<Visual>(), 32, "Visual must remain strictly 32 bytes");
     assert_eq!(size_of::<LayerSpec>(), 16, "LayerSpec ABI must remain 16 bytes");
     assert_eq!(size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(size_of::<BlendMode>(), 1);
@@ -355,6 +356,16 @@ fn paint_keep_same_visual_and_snapshot_invalidation() {
     enable_strict_keep(&mut rt);
     rt.set_srgb_blend(true);
 
+    // Step snapshot assertions on a sibling runtime so `frame_snapshot` neither clears `rt.instances`
+    // nor sets `keep.off_once` between `PaintKeep` frames.
+    let mut rt_snap = Runtime::new(
+        KeepSt { mode: BlendMode::Normal, bg, fg },
+        keep_view,
+        (32.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    rt_snap.set_srgb_blend(true);
+
     let sequence = [
         BlendMode::Normal,
         BlendMode::Multiply,
@@ -365,6 +376,10 @@ fn paint_keep_same_visual_and_snapshot_invalidation() {
     for (step, &mode) in sequence.iter().enumerate() {
         if step > 0 {
             rt.update(|s, tx| {
+                s.mode = mode;
+                tx.instant();
+            });
+            rt_snap.update(|s, tx| {
                 s.mode = mode;
                 tx.instant();
             });
@@ -384,15 +399,15 @@ fn paint_keep_same_visual_and_snapshot_invalidation() {
             assert_eq!(layer_modes, vec![mode], "step {step}: expected layer for {mode:?}");
         }
 
-        let snap = rt.frame_snapshot(step as f64 * 0.016).snapshot;
-        let warned = snap.diagnostics.iter().any(|u| u.feature == "blend_mode");
-        assert_eq!(warned, !mode.is_normal(), "step {step}: snapshot blend_mode warning mismatch");
-
         let px = render_cpu(&rt, 32, 32, [0.0, 0.0, 0.0, 0.0]);
         let want = mode
             .blend_premul_unorm(fg.premul_srgb(1.0), bg.premul_srgb(1.0))
             .map(|v| (v * 255.0).round() as u8);
         assert_rgba_near(rgba_from_bgra(&px, 32, 16, 16), want, 1, &format!("keep step {step} {mode:?}"));
+
+        let snap = rt_snap.frame_snapshot(step as f64 * 0.016).snapshot;
+        let warned = snap.diagnostics.iter().any(|u| u.feature == "blend_mode");
+        assert_eq!(warned, !mode.is_normal(), "step {step}: snapshot blend_mode warning mismatch");
     }
 }
 

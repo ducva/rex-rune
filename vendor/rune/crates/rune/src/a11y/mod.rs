@@ -62,10 +62,20 @@ pub(crate) mod tree;
 #[cfg(test)]
 mod tree_tests;
 #[cfg(test)]
+mod unix_tests;
+#[cfg(test)]
 mod virtual_set_pos_tests;
 
-#[cfg(all(feature = "accessibility", target_os = "macos"))]
+#[cfg(any(all(feature = "accessibility", target_os = "macos"), test))]
 mod macos;
+
+/// Installs the macOS `NSApplication` hooks for `AXManualAccessibility` and
+/// `AXEnhancedUserInterface` once per process so assistive and window-management clients
+/// can activate Rune's accessibility tree before querying any window's `NSView`.
+#[cfg(all(feature = "accessibility", target_os = "macos"))]
+pub(crate) fn install_macos_app_accessibility() {
+    macos::install_app_accessibility();
+}
 #[cfg(all(feature = "accessibility", target_os = "linux"))]
 mod unix;
 #[cfg(all(feature = "accessibility", target_os = "windows"))]
@@ -245,7 +255,7 @@ impl Announcement {
     pub(crate) fn words(&self) -> Option<(String, crate::LiveRegion)> {
         if self.text.trim().is_empty() { return None; }
         let mark = if self.said.is_multiple_of(2) { "\u{200B}" } else { "" };
-        Some((format!("{}{mark}", self.text), self.how))
+        Some(([self.text.as_str(), mark].concat(), self.how))
     }
 }
 
@@ -283,7 +293,7 @@ impl Inbox {
         };
     }
 
-    #[cfg_attr(not(all(feature = "accessibility", any(target_os = "linux", target_os = "ios"))), allow(dead_code))]
+    #[cfg_attr(not(any(all(feature = "accessibility", any(target_os = "windows", target_os = "linux", target_os = "ios", target_os = "macos")), test)), allow(dead_code))]
     fn deactivate(&mut self) {
         self.asked = Asked::Deactivate;
         self.actions.clear();
@@ -306,7 +316,7 @@ impl Inbox {
 
 /// What a client asked of the runtime's tree in this turn.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(not(all(feature = "accessibility", any(target_os = "linux", target_os = "ios"))), allow(dead_code))]
+#[cfg_attr(not(any(all(feature = "accessibility", any(target_os = "windows", target_os = "linux", target_os = "ios", target_os = "macos")), test)), allow(dead_code))]
 enum Asked {
     #[default]
     Nothing,
@@ -499,15 +509,27 @@ impl AccessibilityLink {
         queued
     }
 
+    /// True while an unprocessed deactivation or reactivation waits in `inbox`, so `update` and
+    /// `update_paced` do not emit an incremental delta (`tree: None`) to a deactivated or freshly
+    /// re-created `Placeholder` adapter before `receive` runs.
+    fn has_pending_reset(&self) -> bool {
+        self.shared
+            .inbox
+            .lock()
+            .is_ok_and(|i| matches!(i.asked, Asked::Deactivate | Asked::Reactivate))
+    }
+
     pub(super) fn update(&mut self, rt: &mut crate::runtime::RuntimeCore) -> Option<TreeUpdate> {
         self.adopt(rt);
+        if self.has_pending_reset() {
+            return None;
+        }
         let started = log().then(crate::time::now);
         let (update, revision) = tree::update_with_revision(&mut rt.semantic_host())?;
         self.record_published_revision(revision);
         if let Some(t) = started { eprintln!("rune: a11y update ({revision}): {} nodes in {:.0} us", update.nodes.len(), t.elapsed().as_secs_f64() * 1e6); }
         Some(update)
     }
-
 
     /// Paced variant of [`Self::update`] for desktop window turns: during active scroll or drag,
     /// non-urgent updates wait up to [`throttle::SYNC_INTERVAL`] (80 ms), while urgent changes
@@ -521,14 +543,18 @@ impl AccessibilityLink {
         now: crate::time::Instant,
     ) -> Option<TreeUpdate> {
         self.adopt(rt);
-        if !rt.a11y_active() {
+        if !rt.a11y_active() || self.has_pending_reset() {
             throttle.reset();
             return None;
         }
         let motion = rt.a11y_motion_active();
-        let urgent = motion && *throttle != throttle::State::Rest && rt.a11y_urgent();
+        let streaming = rt.a11y_streaming_active();
+        let urgent = (motion || streaming) && *throttle != throttle::State::Rest && rt.a11y_urgent();
         let mut sync = false;
-        for throttle::Effect::SyncNow in throttle::step(throttle, throttle::Event::Turn { now, motion, urgent }) {
+        for throttle::Effect::SyncNow in throttle::step(
+            throttle,
+            throttle::Event::Turn { now, motion, streaming, urgent },
+        ) {
             sync = true;
         }
         if !sync {
@@ -623,6 +649,11 @@ impl Adapter {
         let queued = self.link.receive(rt, name);
         if !rt.a11y_active() {
             self.throttle.reset();
+            #[cfg(all(feature = "accessibility", target_os = "macos"))]
+            self.inner.deactivate();
+        } else {
+            #[cfg(all(feature = "accessibility", target_os = "macos"))]
+            self.inner.ensure_active();
         }
         queued
     }
@@ -635,21 +666,41 @@ impl Adapter {
         self.inner.notify(tree::Changes { structure: true, moved: false });
     }
 
-    /// Wake deadline for a deferred scroll/drag tree update, so `Host::wake_deadline` flushes
-    /// even when redraws stop arriving while motion stays active.
+    /// Wake deadline for a deferred scroll/drag tree update (or Windows idle UIA deactivation
+    /// probe), so `Host::wake_deadline` flushes even when redraws stop arriving.
     pub(crate) fn sync_deadline(&self) -> Option<crate::time::Instant> {
-        self.throttle.deadline()
+        let throttle = self.throttle.deadline();
+        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        {
+            match (throttle, self.inner.idle_deadline()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        }
+        #[cfg(not(all(feature = "accessibility", target_os = "windows")))]
+        throttle
     }
 
     /// Sends the tree's changes since the last update, pacing non-urgent updates during active
     /// scroll or drag to [`throttle::SYNC_INTERVAL`].
     pub(crate) fn sync_core(&mut self, rt: &mut crate::runtime::RuntimeCore) {
-        if let Some(update) = self.link.update_paced(rt, &mut self.throttle, crate::time::now()) {
+        let now = crate::time::now();
+        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        if self.inner.try_deactivate_idle(now) {
+            self.throttle.reset();
+            return;
+        }
+        if let Some(update) = self.link.update_paced(rt, &mut self.throttle, now) {
             self.dispatch(rt, update);
         }
     }
 
     fn sync_immediate(&mut self, rt: &mut crate::runtime::RuntimeCore) {
+        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        if self.inner.try_deactivate_idle(crate::time::now()) {
+            self.throttle.reset();
+            return;
+        }
         self.throttle.reset();
         if let Some(update) = self.link.update(rt) {
             self.dispatch(rt, update);

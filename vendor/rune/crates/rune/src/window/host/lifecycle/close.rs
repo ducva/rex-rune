@@ -227,7 +227,7 @@ impl Host {
         }
         self.app.set_live_visible(false);
         // While the window still shows its last frames.
-        if let Some(trace) = &mut self.trace { trace.settle_presents(crate::frame::present_time::SETTLE); }
+        self.settle_trace_presents();
         if self.keep_running {
             self.drain_frame_presented_with(false);
         } else {
@@ -273,9 +273,9 @@ impl Host {
     /// Marks this host permanently finished, closing its `WindowHandle` and `AppHandle` queues
     /// so queued and subsequent requests drop instead of waking a dead slot.
     pub(in crate::window) fn finish_host(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(window) = self.native_handle.native_window() {
-            crate::taskbar::linux::remove(u64::from(window.id()));
+            crate::taskbar::remove_window(&window);
         }
         self.life.finish();
         self.native_handle.mark_closed(None);
@@ -340,9 +340,9 @@ impl Host {
     /// (`placement`, `display`, `scale`, `with_raw_handle`, etc.) treat it as closed immediately
     /// even when `self.win` is intentionally kept alive for fast exit after `destroy_window_now`.
     pub(super) fn clear_native_handle(&self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(window) = self.native_handle.native_window() {
-            crate::taskbar::linux::remove(u64::from(window.id()));
+            crate::taskbar::remove_window(&window);
         }
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = std::sync::Weak::new();
         self.native_handle.native.ready.store(false, Ordering::Release);
@@ -355,6 +355,7 @@ impl Host {
     pub(in crate::window) fn closes(&self) -> bool { self.life.closes(self.keep_running, self.win.is_some()) }
 
     pub(in crate::window) fn close_hook(&mut self) {
+        self.app.rt_mut().cancel_pending_pastes();
         self.app.run_on_close();
         // Before the window hides or the app exits: a lock or clear must reach the worker.
         self.clipboard.flush_core(self.app.rt_mut());
@@ -526,6 +527,8 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.menus.detach_window();
         self.win = None;
+        #[cfg(target_os = "macos")]
+        self.app.rt_mut().paint.set_native_materials(false);
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
         self.clear_native_handle();
@@ -552,11 +555,7 @@ impl Host {
                 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
                 if can_park {
                     renderer.clear_for_park();
-                    let rt = self.app.rt();
-                    let snap = renderer.residency_snapshot(rt.residency_window_id(), Some(&rt.text.atlas), Some(&rt.images));
-                    rt.set_gpu_residency(Some(snap));
-                    self.native_handle.set_residency(Some(snap));
-                    crate::render::residency::publish_window_residency(snap);
+                    super::super::gpu_loss::publish_gpu_snapshots(&renderer, self.app.rt(), &self.native_handle);
                     self.retire.retire_now(&gpu, crate::time::now());
                     self.parked_gpu = Some((gpu, renderer));
                 } else {
@@ -628,7 +627,7 @@ impl Host {
             // Preserve `Host` field drop order (`trace` -> `idle_inhibit` -> `win` -> `gpu`) so
             // tracing and Wayland idle inhibition settle before the surface drops, and surface,
             // compositor holds, and staging readbacks release before `strong_count` or polling.
-            self.trace = None;
+            self.clear_trace();
             self.idle_inhibit.release();
             if self.win.is_some() {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

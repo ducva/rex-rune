@@ -3,14 +3,17 @@
 //! `platform/web.rs`, which only builds on `wasm32`, so the tests run headless.
 #![cfg_attr(not(test), allow(dead_code))]
 
+pub(crate) mod click_through;
 pub(crate) mod cpu_canvas;
 pub(crate) mod draw_mode;
+pub(crate) mod focus_policy;
 pub(crate) mod gpu_recovery;
 pub(crate) mod handover_machine;
 pub(crate) mod in_canvas;
 pub(crate) mod islands;
 pub(crate) mod platform_events;
 pub(crate) mod pointer_telemetry;
+pub(crate) mod present;
 pub(crate) mod startup;
 pub(crate) mod viewport_keyboard;
 
@@ -115,12 +118,15 @@ pub(crate) struct SurfaceAlpha {
 ///
 /// - Opaque apps (`transparent == false`) keep `default_mode` (`Opaque`) so the browser avoids
 ///   compositing every frame over the page.
-/// - Transparent WebGPU canvases pick `PreMultiplied` when offered (W3C WebGPU defines `"opaque"`
-///   and `"premultiplied"`), falling back to opaque if an adapter advertises none.
-/// - Transparent WebGL2 canvases keep `default_mode` (`Opaque`) because `wgpu-hal`'s GLES adapter
-///   advertises only `[Opaque]` while creating the WebGL2 context with default
-///   `{ alpha: true, premultipliedAlpha: true }`, so the canvas still composites premultiplied
-///   alpha over the page while `wgpu-core` validates `config.alpha_mode` against `supported`.
+/// - Transparent WebGPU canvases select `PreMultiplied` unconditionally: W3C WebGPU guarantees
+///   `"premultiplied"` on every `GPUCanvasContext` and `wgpu`'s webgpu backend maps
+///   `CompositeAlphaMode::PreMultiplied` to `GpuCanvasAlphaMode::Premultiplied` in
+///   `Surface::configure` even though pinned `wgpu 30.0.1`'s `get_capabilities` statically reports
+///   only `[Opaque]` (matching `surface_usage` below).
+/// - Transparent WebGL2 canvases select `PreMultiplied` when `supported` advertises it (as Rune's
+///   vendored `wgpu-hal` does on `webgl` with explicit `{ alpha: true, premultipliedAlpha: true }`
+///   context attributes), and otherwise keep `default_mode` (`Opaque`) while keeping runtime
+///   transparency enabled so unpatched `wgpu-hal` builds still satisfy `wgpu-core` validation.
 pub(crate) fn select_surface_alpha(
     default_mode: wgpu::CompositeAlphaMode,
     supported: &[wgpu::CompositeAlphaMode],
@@ -130,7 +136,9 @@ pub(crate) fn select_surface_alpha(
     if !transparent {
         return SurfaceAlpha { mode: default_mode, transparent: false };
     }
-    if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+    if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+        || backend == wgpu::Backend::BrowserWebGpu
+    {
         return SurfaceAlpha { mode: wgpu::CompositeAlphaMode::PreMultiplied, transparent: true };
     }
     if backend == wgpu::Backend::Gl {
@@ -563,23 +571,32 @@ pub(crate) fn web_touch_hold_policy(live_contextmenu: bool) -> crate::runtime::T
     }
 }
 
-fn is_desktop_autoscroll_platform_token(lower: &str) -> bool {
-    lower.starts_with("win")
-        || lower.contains("windows")
-        || lower.contains("linux")
-        || lower.contains("chrome os")
-        || lower.contains("chromeos")
-        || lower.contains("chromium os")
-        || lower.contains("cros")
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &[u8]) -> bool {
+    haystack.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-fn is_disallowed_autoscroll_token(lower: &str) -> bool {
-    lower.contains("android")
-        || lower.contains("iphone")
-        || lower.contains("ipad")
-        || lower.contains("ipod")
-        || lower.contains("windows phone")
-        || lower.contains("wince")
+fn contains_ignore_ascii_case(haystack: &str, needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn is_desktop_autoscroll_platform_token(token: &str) -> bool {
+    starts_with_ignore_ascii_case(token, b"win")
+        || contains_ignore_ascii_case(token, b"windows")
+        || contains_ignore_ascii_case(token, b"linux")
+        || contains_ignore_ascii_case(token, b"chrome os")
+        || contains_ignore_ascii_case(token, b"chromeos")
+        || contains_ignore_ascii_case(token, b"chromium os")
+        || contains_ignore_ascii_case(token, b"cros")
+}
+
+fn is_disallowed_autoscroll_token(token: &str) -> bool {
+    contains_ignore_ascii_case(token, b"android")
+        || contains_ignore_ascii_case(token, b"iphone")
+        || contains_ignore_ascii_case(token, b"ipad")
+        || contains_ignore_ascii_case(token, b"ipod")
+        || contains_ignore_ascii_case(token, b"windows phone")
+        || contains_ignore_ascii_case(token, b"wince")
 }
 
 /// Whether middle-click autoscroll should be enabled for a browser host described by
@@ -598,25 +615,35 @@ pub(crate) fn web_autoscroll_enabled(
     if mobile {
         return false;
     }
-    let uad = uad_platform.trim().to_ascii_lowercase();
-    if !uad.is_empty() && uad != "unknown" {
-        if is_disallowed_autoscroll_token(&uad) || uad.contains("mac") || uad.contains("ios") {
+    let uad = uad_platform.trim();
+    if !uad.is_empty() && !uad.eq_ignore_ascii_case("unknown") {
+        if is_disallowed_autoscroll_token(uad)
+            || contains_ignore_ascii_case(uad, b"mac")
+            || contains_ignore_ascii_case(uad, b"ios")
+        {
             return false;
         }
-        return is_desktop_autoscroll_platform_token(&uad);
+        return is_desktop_autoscroll_platform_token(uad);
     }
-    let plat = platform.trim().to_ascii_lowercase();
-    let ua = user_agent.trim().to_ascii_lowercase();
-    if is_disallowed_autoscroll_token(&plat) || is_disallowed_autoscroll_token(&ua) {
+    let plat = platform.trim();
+    let ua = user_agent.trim();
+    if is_disallowed_autoscroll_token(plat) || is_disallowed_autoscroll_token(ua) {
         return false;
     }
-    if plat.contains("mac") || plat.contains("ios") || ua.contains("macintosh") || ua.contains("mac os") {
+    if contains_ignore_ascii_case(plat, b"mac")
+        || contains_ignore_ascii_case(plat, b"ios")
+        || contains_ignore_ascii_case(ua, b"macintosh")
+        || contains_ignore_ascii_case(ua, b"mac os")
+    {
         return false;
     }
     if !plat.is_empty() {
-        return is_desktop_autoscroll_platform_token(&plat);
+        return is_desktop_autoscroll_platform_token(plat);
     }
-    ua.contains("windows") || ua.contains("cros") || ua.contains("chromeos") || ua.contains("linux")
+    contains_ignore_ascii_case(ua, b"windows")
+        || contains_ignore_ascii_case(ua, b"cros")
+        || contains_ignore_ascii_case(ua, b"chromeos")
+        || contains_ignore_ascii_case(ua, b"linux")
 }
 
 /// Decodes the `\x1f`-delimited hint produced by `bridge.js::navigatorPlatformHint` and returns

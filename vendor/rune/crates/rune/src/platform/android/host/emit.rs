@@ -39,22 +39,22 @@ pub(crate) unsafe fn schedule_a11y_wake(
 ) {
     let ms = delay.as_millis().clamp(1, i64::MAX as u128) as jlong;
     let args = [jvalue { j: jlong::from(attempt.0) }, jvalue { j: ms }];
-    if let Some(view) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        // SAFETY: `env`, `view.obj`, and `schedule_a11y_wake_after` are valid `(JJ)V` JNI handles.
-        unsafe {
-            if let Some(call) = (**env).CallVoidMethodA {
-                call(env, view.obj, view.schedule_a11y_wake_after, args.as_ptr());
-                jni_clear_exception(env);
-            }
+    let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(view) = guard.as_ref() else { return };
+    // SAFETY: `env`, `view.obj`, and `schedule_a11y_wake_after` are valid `(JJ)V` JNI handles.
+    unsafe {
+        if let Some(call) = (**env).CallVoidMethodA {
+            call(env, view.obj, view.schedule_a11y_wake_after, args.as_ptr());
+            jni_clear_exception(env);
         }
     }
 }
 
 unsafe fn cancel_a11y_wake(env: *mut JNIEnv, host: &Host) {
-    if let Some(view) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
-        unsafe { call_void_0(env, view.obj, view.cancel_a11y_wake) };
-    }
+    let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(view) = guard.as_ref() else { return };
+    // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+    unsafe { call_void_0(env, view.obj, view.cancel_a11y_wake) };
 }
 
 pub(super) fn post_wake_from_any_thread(view_bridge: &Mutex<Option<ViewBridge>>) {
@@ -234,9 +234,10 @@ pub(super) fn dispatch_with_target(
                     if !guard.host.native_window.is_null() {
                         let srgb_blend = guard.host.stack.top_srgb_blend();
                         let transparent = guard.host.stack.top_transparent();
-                        let res = if let Some(surface) = &mut guard.host.surface {
+                        let (res, gpu_replaced) = if let Some(surface) = &mut guard.host.surface {
+                            let prev_gpu_gen = surface.gpu_generation();
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
-                            unsafe {
+                            let res = unsafe {
                                 surface.attach_native_window(
                                     guard.host.native_window.cast::<c_void>(),
                                     viewport,
@@ -244,10 +245,11 @@ pub(super) fn dispatch_with_target(
                                     srgb_blend,
                                     transparent,
                                 )
-                            }
+                            };
+                            (res, surface.gpu_generation() != prev_gpu_gen)
                         } else {
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
-                            unsafe {
+                            let res = unsafe {
                                 AndroidSurface::from_native_window(
                                     guard.host.native_window.cast::<c_void>(),
                                     viewport,
@@ -259,15 +261,25 @@ pub(super) fn dispatch_with_target(
                             .map(|(surface, size, applied_scale)| {
                                 guard.host.surface = Some(surface);
                                 (size, applied_scale)
-                            })
+                            });
+                            (res, false)
                         };
                         match res {
                             Ok((size, applied_scale)) => {
+                                if gpu_replaced {
+                                    guard.host.stack.drop_renderers();
+                                }
                                 guard.host.stack.set_viewport(size, applied_scale);
                                 let _ = guard.host.stack.pump();
                                 guard.committed = true;
                             }
-                            Err(err) => eprintln!("rune: android surface attach failed: {err}"),
+                            Err(err) => {
+                                if guard.host.surface.as_ref().is_some_and(AndroidSurface::is_gpu_lost) {
+                                    guard.host.surface = None;
+                                    guard.host.stack.drop_renderers();
+                                }
+                                eprintln!("rune: android surface attach failed: {err}");
+                            }
                         }
                     }
                 }
@@ -295,6 +307,7 @@ pub(super) fn dispatch_with_target(
                 Effect::SetDark(dark) => host.stack.set_dark(dark),
                 Effect::SetAccent(accent) => host.stack.set_accent(accent),
                 Effect::SetReducedTransparency(reduced) => host.stack.set_reduced_transparency(reduced),
+                Effect::SetTextScale(scale) => host.stack.set_text_scale(scale),
                 Effect::SetVisible(visible) => host.stack.set_host_visible(visible),
                 Effect::SetActive(active) => host.stack.set_host_focused(active),
                 Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),
@@ -326,10 +339,16 @@ pub(super) fn dispatch_with_target(
                 }
                 Effect::SetIme { editor, restart } => {
                     if editor.is_none() { host.stack.clear_ime_window(); }
-                    if let Some(v) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                        // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
-                        pending_ime = unsafe { LocalRef::promote(env, v.obj) }
-                            .map(|obj| (obj, v.set_ime_state, editor, None, restart));
+                    let next_ime = {
+                        let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.as_ref().map(|v| {
+                            // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
+                            unsafe { LocalRef::promote(env, v.obj) }
+                                .map(|obj| (obj, v.set_ime_state, editor, None, restart))
+                        })
+                    };
+                    if let Some(ime) = next_ime {
+                        pending_ime = ime;
                     }
                 }
                 Effect::CancelFrame => {
@@ -372,11 +391,12 @@ pub(super) fn dispatch_with_target(
                         None
                     };
                     if let Some((outcome, pending_haptics, pick_step, presence_step, (editor, window_sync))) = frame_result {
-                        if !pending_haptics.is_empty()
-                            && let Some(v) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-                        {
-                            // SAFETY: `env` is the UI thread's `JNIEnv*` and `v` is locked.
-                            unsafe { haptics::flush_jni(env, v.obj, v.perform_haptic, v.api_level, outcome.drew, pending_haptics) };
+                        if !pending_haptics.is_empty() {
+                            let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(v) = guard.as_ref() {
+                                // SAFETY: `env` is the UI thread's `JNIEnv*` and `v` is locked.
+                                unsafe { haptics::flush_jni(env, v.obj, v.perform_haptic, v.api_level, outcome.drew, pending_haptics) };
+                            }
                         }
                         let mut needs_redraw = outcome.animating;
                         match pick_step {
@@ -409,10 +429,16 @@ pub(super) fn dispatch_with_target(
                         );
                         for next in follow {
                             if let Effect::SetIme { editor, restart } = next {
-                                if let Some(v) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                                    // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
-                                    pending_ime = unsafe { LocalRef::promote(env, v.obj) }
-                                        .map(|obj| (obj, v.set_ime_state, editor, field_bounds_px, restart));
+                                let next_ime = {
+                                    let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.as_ref().map(|v| {
+                                        // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
+                                        unsafe { LocalRef::promote(env, v.obj) }
+                                            .map(|obj| (obj, v.set_ime_state, editor, field_bounds_px, restart))
+                                    })
+                                };
+                                if let Some(ime) = next_ime {
+                                    pending_ime = ime;
                                 }
                             } else {
                                 apply_view_schedule(env, &host.bridge, next);
@@ -421,11 +447,18 @@ pub(super) fn dispatch_with_target(
                         if pending_ime.is_none()
                             && host.state.ime_editor.is_some()
                             && let Some(sel) = window_sync.update_selection
-                            && let Some(v) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
-                            // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
-                            pending_selection = unsafe { LocalRef::promote(env, v.obj) }
-                                .map(|obj| (obj, v.update_ime_selection, sel));
+                            let next_selection = {
+                                let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.as_ref().map(|v| {
+                                    // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
+                                    unsafe { LocalRef::promote(env, v.obj) }
+                                        .map(|obj| (obj, v.update_ime_selection, sel))
+                                })
+                            };
+                            if let Some(selection) = next_selection {
+                                pending_selection = selection;
+                            }
                         }
                         #[cfg(feature = "accessibility")]
                         if let Some(sync) = host.stack.a11y_sync(&mut host.a11y, crate::time::now()) {

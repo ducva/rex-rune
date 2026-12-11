@@ -116,7 +116,8 @@ impl ShapeBuilder {
         match &self.source {
             ShapeSource::Static(_) => 0,
             ShapeSource::PassiveRev { rev, .. } => match mode {
-                PassiveShapeMode::Live | PassiveShapeMode::Peek => rev.get(),
+                PassiveShapeMode::Live => self.frame_rev.get().unwrap_or_else(|| rev.get()),
+                PassiveShapeMode::Peek => rev.get(),
                 PassiveShapeMode::Hold => self.last_painted_rev.get().unwrap_or_else(|| rev.get()),
             },
             ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_) => match mode {
@@ -128,21 +129,29 @@ impl ShapeBuilder {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_dirty(&self) -> bool {
         self.is_versioned() && self.last_painted_rev.get() != Some(self.current_rev())
     }
 
     #[inline]
-    pub(crate) fn is_dirty_active(&self) -> bool {
-        self.is_active() && self.last_painted_rev.get() != Some(self.current_rev())
+    pub(crate) fn frame_rev(&self) -> Option<u64> {
+        self.frame_rev.get()
     }
 
     #[inline]
-    pub(crate) fn begin_paint_frame(&self) {
+    pub(crate) fn resolved_rev(&self) -> Option<u64> {
+        self.resolved_rev.get()
+    }
+
+    #[inline]
+    pub(crate) fn begin_paint_frame(&self, mode: PassiveShapeMode) {
         self.resolved_rev.set(None);
-        if self.is_active() {
+        if self.is_active() || (self.is_versioned() && mode == PassiveShapeMode::Live) {
             self.frame_rev.set(Some(self.current_rev()));
+        } else {
+            self.frame_rev.set(None);
         }
     }
 
@@ -182,16 +191,20 @@ impl ShapeBuilder {
         let resolved = self.resolved_rev.take();
         match &self.source {
             ShapeSource::Static(_) => {}
-            ShapeSource::PassiveRev { rev, .. } => {
-                if mode == PassiveShapeMode::Live {
-                    self.last_painted_rev.set(Some(resolved.unwrap_or_else(|| rev.get())));
+            ShapeSource::PassiveRev { .. } => {
+                if mode == PassiveShapeMode::Live
+                    && let Some(r) = resolved.or(snapped)
+                {
+                    self.last_painted_rev.set(Some(r));
                 }
             }
             ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_) => {
-                if matches!(mode, PassiveShapeMode::Live | PassiveShapeMode::Hold) {
+                if matches!(mode, PassiveShapeMode::Live | PassiveShapeMode::Hold)
+                    && let Some(r) = snapped.or(resolved)
+                {
                     // Use the frame snapshot so `last_painted_rev` stays aligned with `keep_begin`'s
                     // `own_key` and never swallows a concurrent background-thread bump.
-                    self.last_painted_rev.set(Some(snapped.or(resolved).unwrap_or_else(|| self.current_rev())));
+                    self.last_painted_rev.set(Some(r));
                 }
             }
         }
@@ -208,10 +221,10 @@ impl ShapeBuilder {
     }
 
     /// Carries `last_painted_rev` from `old` when a view rebuild swaps in a fresh builder bound
-    /// to the same revision handle (`Rc<Cell<u64>>`, `LiveRev`, or `LiveShape`), so a quiet no-op
-    /// rebuild does not drop the held revision.
+    /// to the same revision handle (`Rc<Cell<u64>>`, `LiveRev`, or `LiveShape`), returning whether
+    /// both builders share that revision source.
     #[inline]
-    pub(crate) fn carry_last_painted_from(&self, old: &Self) {
+    pub(crate) fn carry_last_painted_from(&self, old: &Self) -> bool {
         let same = match (&self.source, &old.source) {
             (ShapeSource::PassiveRev { rev: a, .. }, ShapeSource::PassiveRev { rev: b, .. }) => Rc::ptr_eq(a, b),
             (ShapeSource::LiveRev { rev: a, .. }, ShapeSource::LiveRev { rev: b, .. }) => {
@@ -223,6 +236,12 @@ impl ShapeBuilder {
         if self.last_painted_rev.get().is_none() && same {
             self.last_painted_rev.set(old.last_painted_rev.get());
         }
+        same
+    }
+
+    #[inline]
+    pub(crate) fn sync_carried_painted_rev(&self, local_rev: Option<u64>) {
+        self.last_painted_rev.set(local_rev);
     }
 
     /// Resolves the cached shape for `(size, scale, rev)`. Intentionally does **not** update

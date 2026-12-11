@@ -12,8 +12,9 @@ ownership of source files and deeper internals, see [AGENTS.md](../AGENTS.md).
 - [Zig](https://ziglang.org/) 0.17.x. The `ghostty-vt` crate builds Ghostty's VT
   library from a checksum-pinned source archive with Zig.
 - Linux with Wayland or X11, plus the usual graphics/input libraries: Vulkan,
-  xkbcommon, fontconfig and the Wayland/X11 client libraries. For macOS or
-  Windows source builds, see [macOS](#macos) and [Windows](#windows).
+  OpenGL/EGL for Rune's fallback, xkbcommon, fontconfig and the Wayland/X11
+  client libraries. For other platforms, see [macOS](#macos) and
+  [Windows](#windows).
 - A running Rex server that supports an API revision from 0 through 37.
   Compatibility records cover Linux servers **1.0.2-preview.1 (`e4ea8225`, API 37)**,
   **0.1.0-snapshot.2870 (`e48af6d4`, API 31)**,
@@ -402,16 +403,15 @@ Five dependencies are vendored with small, documented patches and wired in
 through `[patch]` in [`Cargo.toml`](../Cargo.toml):
 
 - [`vendor/rune/`](../vendor/rune/README.md): just the `rune` crate from
-  `anomalyco/rune` at `9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749` (MIT).
+  `anomalyco/rune` at `2b7af1de6c9804efe8a00f9c867bb2e43aa84490` (MIT).
   Upstream chooses Mailbox for frame-callback-paced Wayland surfaces. Rex keeps
   its top-level presentation override, `Tx::system_dark`, GSettings bus handling,
   3 pt native titlebar drag threshold and a read-only `Runtime::ime_purpose` for
-  its tests. The other Rune crates and seven of the nine upstream registry
-  patches use the same revision; `accesskit_atspi_common` is vendored below,
-  and `sctk-adwaita` is left out because Rex keeps Rune's `wayland-csd-frame`
-  feature off.
-- [`vendor/accesskit_atspi_common/`](../vendor/accesskit_atspi_common/REX-RUNE.md):
-  Rune's copy of `accesskit_atspi_common` 0.21.1 at the same revision (MIT OR
+  its tests. The other Rune crates and four of the five upstream registry
+  patches use the same revision. `sctk-adwaita` is left out because Rex keeps
+  Rune's `wayland-csd-frame` feature off.
+- [`vendor/rune-accesskit-atspi-common/`](../vendor/rune-accesskit-atspi-common/REX-RUNE.md):
+  Rune's internal AT-SPI adapter crate at the same revision (MIT OR
   Apache-2.0), plus a re-filter of a scroll view's rows when it scrolls, so
   rows a scroll brings into view reach AT-SPI (#271).
 - [`vendor/rexrs/`](../vendor/rexrs/REX-RUNE.md): `a10y/rexrs` at `780be3f` (MIT

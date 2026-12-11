@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use super::super::VirtualList;
+use super::super::{OptExtent, VirtualList};
 use super::super::estimates::normalize_row_estimate;
 use super::super::heights::normalize_known_height;
 use super::{
@@ -22,8 +22,9 @@ impl VirtualList {
         row: usize,
         val: Option<f32>,
     ) -> Option<f32> {
-        let old = std::mem::replace(&mut self.measured[row], val);
-        match (old.is_some(), val.is_some()) {
+        let packed = OptExtent::from_option(val);
+        let old = std::mem::replace(&mut self.measured[row], packed);
+        match (old.is_some(), packed.is_some()) {
             (false, true) => self.heights_cache.measured_count += 1,
             (true, false) => {
                 self.heights_cache.measured_count =
@@ -31,7 +32,7 @@ impl VirtualList {
             }
             _ => {}
         }
-        old
+        old.to_option()
     }
 
     #[inline]
@@ -41,14 +42,15 @@ impl VirtualList {
         val: Option<f32>,
         rows: usize,
     ) {
+        let packed = OptExtent::from_option(val);
         if self.known.is_empty() {
-            if val.is_none() {
+            if packed.is_none() {
                 return;
             }
-            self.known.resize(rows, None);
+            self.known.resize(rows, OptExtent::NONE);
         }
-        let old = std::mem::replace(&mut self.known[row], val);
-        match (old.is_some(), val.is_some()) {
+        let old = std::mem::replace(&mut self.known[row], packed);
+        match (old.is_some(), packed.is_some()) {
             (false, true) => self.heights_cache.known_count += 1,
             (true, false) => {
                 self.heights_cache.known_count = self.heights_cache.known_count.saturating_sub(1);
@@ -64,14 +66,15 @@ impl VirtualList {
         val: Option<f32>,
         rows: usize,
     ) {
+        let packed = OptExtent::from_option(val);
         if self.estimates.is_empty() {
-            if val.is_none() {
+            if packed.is_none() {
                 return;
             }
-            self.estimates.resize(rows, None);
+            self.estimates.resize(rows, OptExtent::NONE);
         }
-        let old = std::mem::replace(&mut self.estimates[row], val);
-        match (old.is_some(), val.is_some()) {
+        let old = std::mem::replace(&mut self.estimates[row], packed);
+        match (old.is_some(), packed.is_some()) {
             (false, true) => self.heights_cache.estimates_count += 1,
             (true, false) => {
                 self.heights_cache.estimates_count =
@@ -286,10 +289,7 @@ impl VirtualList {
             };
             let (mut lo, hi) = self.overscan(eff_offset);
             if ctx.pinned {
-                let floor = self.pinned_rows();
-                if floor > 0 {
-                    lo = lo.min(hi.saturating_sub(floor));
-                }
+                lo = self.pinned_window_start(lo, hi);
             }
             let lo = lo.min(rows);
             let hi = hi.max(lo).min(rows);
@@ -541,6 +541,7 @@ impl VirtualList {
 
             for r in stale.start..chunk_end {
                 let resolved = self.measured[r]
+                    .to_option()
                     .or_else(|| self.known_height(r))
                     .or_else(|| self.row_estimate(r))
                     .map(f64::from);
@@ -620,13 +621,13 @@ impl VirtualList {
             let hi = mounted.end.min(rows);
             if has_deferred {
                 for r in lo..hi {
-                    if let Some(h) = self.measured[r] {
+                    if let Some(h) = self.measured[r].to_option() {
                         self.extents.set_extent(r, f64::from(h));
                     }
                 }
                 if let Some(h) = self.pinned_header.map(|i| self.row_of_item(i))
                     && h < rows
-                    && let Some(mh) = self.measured[h]
+                    && let Some(mh) = self.measured[h].to_option()
                 {
                     self.extents.set_extent(h, f64::from(mh));
                 }
@@ -635,6 +636,7 @@ impl VirtualList {
                     let fresh: Vec<Option<f64>> = (lo..hi)
                         .map(|r| {
                             self.measured[r]
+                                .to_option()
                                 .or_else(|| self.known_height(r))
                                 .or_else(|| self.row_estimate(r))
                                 .map(f64::from)

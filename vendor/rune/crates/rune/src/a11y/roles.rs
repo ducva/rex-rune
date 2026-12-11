@@ -90,9 +90,10 @@ impl RoleSpec {
         self
     }
 
+    /// A live region, mirrored as a role-carrying container `div`.
     const fn live(mut self, live: LiveRegion) -> Self {
         self.default_live = Some(live);
-        self
+        self.aria_container()
     }
 
     const fn container(mut self, tag: &'static str) -> Self {
@@ -117,6 +118,11 @@ impl RoleSpec {
         self.takes_pointer = true;
         self
     }
+
+    /// A pressable control mirrored as a role-carrying button that warns when nameless.
+    const fn control(self) -> Self {
+        self.warn_nameless().web_control().pointer()
+    }
 }
 
 /// Every known Rune role and its metadata.
@@ -126,38 +132,42 @@ impl RoleSpec {
 pub(crate) const ROLES: &[RoleSpec] = &[
     RoleSpec::new("group", AkRole::Group),
     RoleSpec::role("text", Role::Label),
-    RoleSpec::new("button", AkRole::Button).warn_nameless().pointer(),
+    RoleSpec::new("button", AkRole::Button)
+        .warn_nameless()
+        .pointer(),
     RoleSpec::new("icon", AkRole::Icon),
     RoleSpec::role("image", Role::Image),
     RoleSpec::new("textbox", AkRole::TextBoxWrapper).pointer(),
-    RoleSpec::role("slider", Role::Slider).warn_nameless().web_control().pointer(),
-    RoleSpec::role("option", Role::ListBoxOption).warn_nameless().web_control().pointer(),
+    RoleSpec::role("slider", Role::Slider).control(),
+    RoleSpec::role("option", Role::ListBoxOption).control(),
     RoleSpec::role("list", Role::List).container("ul"),
     RoleSpec::role("listbox", Role::ListBox).aria_container(),
     RoleSpec::role("dialog", Role::Dialog).aria_container(),
     RoleSpec::role("listitem", Role::ListItem).container("li"),
     RoleSpec::role("list-marker", Role::ListMarker),
     RoleSpec::role("heading", Role::Heading),
-    RoleSpec::role("tab", Role::Tab).warn_nameless().web_control().pointer(),
+    RoleSpec::role("tab", Role::Tab).control(),
     RoleSpec::role("region", Role::Region).container("section"),
-    RoleSpec::role("alert", Role::Alert).live(LiveRegion::Assertive).aria_container(),
+    RoleSpec::role("alert", Role::Alert).live(LiveRegion::Assertive),
     RoleSpec::role("mark", Role::Label),
-    RoleSpec::role("switch", Role::Switch).warn_nameless().web_control().pointer(),
+    RoleSpec::role("switch", Role::Switch).control(),
     RoleSpec::role("link", Role::Link).warn_nameless().pointer(),
-    RoleSpec::role("menuitem", Role::MenuItem).warn_nameless().web_control().pointer(),
-    RoleSpec::role("radio", Role::RadioButton).warn_nameless().web_control().pointer(),
+    RoleSpec::role("menuitem", Role::MenuItem).control(),
+    RoleSpec::role("radio", Role::RadioButton).control(),
     RoleSpec::role("menu", Role::Menu).aria_container(),
-    RoleSpec::role("status", Role::Status).live(LiveRegion::Polite).aria_container(),
+    RoleSpec::role("status", Role::Status).live(LiveRegion::Polite),
     RoleSpec::role("tree", Role::Tree).aria_container(),
     RoleSpec::role("main", Role::Main).container("main"),
     RoleSpec::role("row", Role::Row).aria_container(),
-    RoleSpec::role("treeitem", Role::TreeItem).warn_nameless().web_control(),
-    RoleSpec::role("checkbox", Role::CheckBox).warn_nameless().web_control().pointer(),
+    RoleSpec::role("treeitem", Role::TreeItem)
+        .warn_nameless()
+        .web_control(),
+    RoleSpec::role("checkbox", Role::CheckBox).control(),
     RoleSpec::role("toolbar", Role::Toolbar).aria_container(),
     RoleSpec::role("radiogroup", Role::RadioGroup).aria_container(),
     RoleSpec::role("progressbar", Role::ProgressIndicator),
     RoleSpec::role("note", Role::Note),
-    RoleSpec::role("combobox", Role::ComboBox).warn_nameless().web_control().pointer(),
+    RoleSpec::role("combobox", Role::ComboBox).control(),
     RoleSpec::role("gridcell", Role::GridCell).aria_container(),
     RoleSpec::role("code", Role::Code),
     RoleSpec::role("columnheader", Role::ColumnHeader).aria_container(),
@@ -178,10 +188,10 @@ pub(crate) const ROLES: &[RoleSpec] = &[
     RoleSpec::new("searchbox", AkRole::TextBoxWrapper).pointer(),
     RoleSpec::role("complementary", Role::Complementary).container("aside"),
     RoleSpec::role("blockquote", Role::Blockquote),
-    RoleSpec::role("menuitemcheckbox", Role::MenuItemCheckBox).warn_nameless().web_control().pointer(),
-    RoleSpec::role("menuitemradio", Role::MenuItemRadio).warn_nameless().web_control().pointer(),
-    RoleSpec::role("scrollbar", Role::ScrollBar).warn_nameless().web_control().pointer(),
-    RoleSpec::role("spinbutton", Role::SpinButton).warn_nameless().web_control().pointer(),
+    RoleSpec::role("menuitemcheckbox", Role::MenuItemCheckBox).control(),
+    RoleSpec::role("menuitemradio", Role::MenuItemRadio).control(),
+    RoleSpec::role("scrollbar", Role::ScrollBar).control(),
+    RoleSpec::role("spinbutton", Role::SpinButton).control(),
     RoleSpec::role("tabpanel", Role::TabPanel).aria_container(),
     RoleSpec::role("article", Role::Article).container("article"),
     RoleSpec::role("terminal", Role::Terminal),
@@ -189,7 +199,7 @@ pub(crate) const ROLES: &[RoleSpec] = &[
     RoleSpec::role("form", Role::Form).aria_container(),
     RoleSpec::role("contentinfo", Role::ContentInfo).container("footer"),
     RoleSpec::role("alertdialog", Role::AlertDialog).aria_container(),
-    RoleSpec::role("log", Role::Log).live(LiveRegion::Polite).aria_container(),
+    RoleSpec::role("log", Role::Log).live(LiveRegion::Polite),
     RoleSpec::role("feed", Role::Feed).aria_container(),
     // Rune component aliases and less frequent ARIA roles.
     RoleSpec::new("toggle", AkRole::Button).warn_nameless(),
@@ -216,6 +226,7 @@ pub(crate) const ROLES: &[RoleSpec] = &[
 
 const EMPTY_SLOT: u8 = u8::MAX;
 const ROLE_INDEX_LEN: usize = 256;
+const ROLE_INDEX_MASK: usize = ROLE_INDEX_LEN - 1;
 
 const _: () = assert!(ROLE_INDEX_LEN.is_power_of_two());
 const _: () = assert!(ROLES.len() < EMPTY_SLOT as usize);
@@ -223,46 +234,38 @@ const _: () = assert!(ROLES.len() * 2 <= ROLE_INDEX_LEN);
 
 const fn str_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() { return false; }
     let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] { return false; }
+    while i < a.len() && i < b.len() && a[i] == b[i] {
         i += 1;
     }
-    true
+    i == a.len() && i == b.len()
 }
 
 const fn hash_role(bytes: &[u8]) -> usize {
-    let mut h: u32 = 0x811c_9dc5;
-    let mut i = 0;
+    let (mut h, mut i) = (0x811c_9dc5u32, 0);
     while i < bytes.len() {
-        h ^= bytes[i] as u32;
-        h = h.wrapping_mul(0x0100_0193);
+        h = (h ^ bytes[i] as u32).wrapping_mul(0x0100_0193);
         i += 1;
     }
     h as usize
 }
 
 const fn role_len_bounds() -> (usize, usize) {
-    let mut min = usize::MAX;
-    let mut max = 0usize;
-    let mut i = 0;
+    let (mut min, mut max, mut i) = (usize::MAX, 0usize, 0);
     while i < ROLES.len() {
         let len = ROLES[i].name.len();
-        if len < min { min = len; }
-        if len > max { max = len; }
+        min = if len < min { len } else { min };
+        max = if len > max { len } else { max };
         i += 1;
     }
     (min, max)
 }
 
 const fn build_role_index() -> [u8; ROLE_INDEX_LEN] {
-    let mut table = [EMPTY_SLOT; ROLE_INDEX_LEN];
-    let mask = ROLE_INDEX_LEN - 1;
-    let mut i = 0;
+    let (mut table, mut i) = ([EMPTY_SLOT; ROLE_INDEX_LEN], 0);
     while i < ROLES.len() {
         let name = ROLES[i].name;
-        let mut slot = hash_role(name.as_bytes()) & mask;
+        let mut slot = hash_role(name.as_bytes()) & ROLE_INDEX_MASK;
         loop {
             let existing = table[slot];
             if existing == EMPTY_SLOT {
@@ -272,7 +275,7 @@ const fn build_role_index() -> [u8; ROLE_INDEX_LEN] {
             if str_eq(ROLES[existing as usize].name, name) {
                 panic!("duplicate role in ROLES");
             }
-            slot = (slot + 1) & mask;
+            slot = (slot + 1) & ROLE_INDEX_MASK;
         }
         i += 1;
     }
@@ -289,8 +292,7 @@ pub(crate) const fn index(role: &str) -> Option<u8> {
     if bytes.len() < ROLE_LEN_BOUNDS.0 || bytes.len() > ROLE_LEN_BOUNDS.1 {
         return None;
     }
-    let mask = ROLE_INDEX_LEN - 1;
-    let mut slot = hash_role(bytes) & mask;
+    let mut slot = hash_role(bytes) & ROLE_INDEX_MASK;
     loop {
         let entry = ROLE_INDEX[slot];
         if entry == EMPTY_SLOT {
@@ -299,7 +301,7 @@ pub(crate) const fn index(role: &str) -> Option<u8> {
         if str_eq(ROLES[entry as usize].name, role) {
             return Some(entry);
         }
-        slot = (slot + 1) & mask;
+        slot = (slot + 1) & ROLE_INDEX_MASK;
     }
 }
 
@@ -326,22 +328,29 @@ pub(crate) fn spec(role: &str) -> Option<&'static RoleSpec> {
 /// children belong to its parent (`"none"`, `"presentation"`, an unlabelled decorative icon,
 /// a plain layout box).
 pub(crate) fn map(role: &str, cx: &RoleCtx) -> Option<Role> {
-    if cx.input {
-        return Some(if cx.secure { Role::PasswordInput }
-            else if role == "searchbox" { Role::SearchInput }
-            else if role == "combobox" { Role::EditableComboBox }
-            else if role == "spinbutton" { Role::SpinButton }
-            else if cx.multiline { Role::MultilineTextInput } else { Role::TextInput });
-    }
     match spec(role).map_or(AkRole::Fallback, |s| s.ak) {
+        _ if cx.input => Some(match role {
+            _ if cx.secure => Role::PasswordInput,
+            "searchbox" => Role::SearchInput,
+            "combobox" => Role::EditableComboBox,
+            "spinbutton" => Role::SpinButton,
+            _ if cx.multiline => Role::MultilineTextInput,
+            _ => Role::TextInput,
+        }),
         AkRole::Fixed(r) => Some(r),
-        AkRole::Button => Some(if cx.default_button { Role::DefaultButton } else { Role::Button }),
+        AkRole::Button => Some(button(cx)),
         AkRole::Icon => (cx.labelled || cx.keyed).then_some(Role::Image),
-        AkRole::Separator => (cx.pressable || cx.focusable || cx.labelled || cx.keyed).then_some(Role::Splitter),
+        AkRole::Separator => {
+            (cx.pressable || cx.focusable || cx.labelled || cx.keyed).then_some(Role::Splitter)
+        }
         AkRole::TextBoxWrapper => cx.keyed.then_some(Role::Group),
         AkRole::Omit => None,
         AkRole::Group => group(cx),
-        AkRole::Fallback => Some(if cx.pressable && cx.focusable { Role::Button } else { group(cx).unwrap_or(Role::Group) }),
+        AkRole::Fallback => Some(if cx.pressable && cx.focusable {
+            Role::Button
+        } else {
+            group(cx).unwrap_or(Role::Group)
+        }),
     }
 }
 
@@ -351,12 +360,31 @@ pub(crate) fn map(role: &str, cx: &RoleCtx) -> Option<Role> {
 /// that only takes a pointer's press (a pane that clears a selection, a scrim that closes a
 /// popover) is no button, as a `<div onclick>` isn't: it keeps its press as an action.
 fn group(cx: &RoleCtx) -> Option<Role> {
-    if cx.modal { return Some(Role::Dialog); }
-    if cx.pressable && cx.focusable { return Some(if cx.default_button { Role::DefaultButton } else { Role::Button }); }
-    if cx.scrolls { return Some(Role::ScrollView); }
-    if cx.has_text { return Some(Role::Label); }
-    if cx.image && (cx.keyed || cx.labelled) { return Some(Role::Image); }
+    if cx.modal {
+        return Some(Role::Dialog);
+    }
+    if cx.pressable && cx.focusable {
+        return Some(button(cx));
+    }
+    if cx.scrolls {
+        return Some(Role::ScrollView);
+    }
+    if cx.has_text {
+        return Some(Role::Label);
+    }
+    if cx.image && (cx.keyed || cx.labelled) {
+        return Some(Role::Image);
+    }
     (cx.keyed || cx.labelled).then_some(Role::Group)
+}
+
+/// A button, promoted to the default button when `cx.default_button` is set.
+fn button(cx: &RoleCtx) -> Role {
+    if cx.default_button {
+        Role::DefaultButton
+    } else {
+        Role::Button
+    }
 }
 
 /// Whether debug builds warn when a focusable element with this role has no accessible name.
@@ -396,31 +424,51 @@ pub(crate) fn takes_pointer(role: &str) -> bool {
 /// Per-AccessKit-`Role` traits shared by the native tree, JSON dump, and web focus proxy.
 #[derive(Clone, Copy)]
 struct AkRoleMeta {
-    named_from_content: bool,
-    selectable_item: bool,
-    leaf_control: bool,
-    named_by_accesskit: bool,
     focus_role: &'static str,
+    flags: u8,
 }
 
-impl AkRoleMeta {
-    const DEFAULT: Self = Self {
-        named_from_content: false,
-        selectable_item: false,
-        leaf_control: false,
-        named_by_accesskit: false,
-        focus_role: "group",
-    };
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<AkRoleMeta>() <= 24);
 
-    const fn focus(mut self, role: &'static str) -> Self { self.focus_role = role; self }
-    const fn content_name(mut self) -> Self { self.named_from_content = true; self }
-    const fn selectable(mut self) -> Self { self.selectable_item = true; self }
-    const fn leaf(mut self) -> Self { self.leaf_control = true; self }
-    const fn ak_named(mut self) -> Self { self.named_by_accesskit = true; self }
+impl AkRoleMeta {
+    const NAMED_FROM_CONTENT: u8 = 1 << 0;
+    const SELECTABLE_ITEM: u8 = 1 << 1;
+    const LEAF_CONTROL: u8 = 1 << 2;
+    const NAMED_BY_ACCESSKIT: u8 = 1 << 3;
+
+    const fn focus(mut self, role: &'static str) -> Self {
+        self.focus_role = role;
+        self
+    }
+    const fn content_name(mut self) -> Self {
+        self.flags |= Self::NAMED_FROM_CONTENT;
+        self
+    }
+    const fn selectable(mut self) -> Self {
+        self.flags |= Self::SELECTABLE_ITEM;
+        self
+    }
+    const fn leaf(mut self) -> Self {
+        self.flags |= Self::LEAF_CONTROL;
+        self
+    }
+    const fn ak_named(mut self) -> Self {
+        self.flags |= Self::NAMED_BY_ACCESSKIT;
+        self
+    }
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.flags & bit) != 0
+    }
 }
 
 const fn ak_meta(role: Role) -> AkRoleMeta {
-    const D: AkRoleMeta = AkRoleMeta::DEFAULT;
+    const D: AkRoleMeta = AkRoleMeta {
+        focus_role: "group",
+        flags: 0,
+    };
     match role {
         Role::Button => D.focus("button").leaf().ak_named(),
         Role::DefaultButton => D.focus("button").leaf().content_name(),
@@ -439,9 +487,15 @@ const fn ak_meta(role: Role) -> AkRoleMeta {
         Role::Row => D.focus("row").content_name().selectable(),
         Role::GridCell => D.focus("gridcell").content_name().selectable(),
         Role::Cell => D.focus("gridcell").content_name(),
-        Role::ColumnHeader | Role::RowHeader | Role::Tooltip | Role::Status | Role::Alert => D.content_name(),
+        Role::ColumnHeader | Role::RowHeader | Role::Tooltip | Role::Status | Role::Alert => {
+            D.content_name()
+        }
         Role::Heading => D.focus("heading").content_name(),
-        Role::TextInput | Role::MultilineTextInput | Role::SearchInput | Role::PasswordInput | Role::Terminal => D.focus("textbox"),
+        Role::TextInput
+        | Role::MultilineTextInput
+        | Role::SearchInput
+        | Role::PasswordInput
+        | Role::Terminal => D.focus("textbox"),
         Role::Slider => D.focus("slider"),
         Role::SpinButton => D.focus("spinbutton"),
         Role::ScrollBar => D.focus("scrollbar"),
@@ -464,12 +518,12 @@ const fn ak_meta(role: Role) -> AkRoleMeta {
 pub(crate) fn named_from_content(role: Role) -> bool {
     // Containers (groups, dialogs, toolbars) are named by their label alone: their content is
     // what a reader moves through.
-    ak_meta(role).named_from_content
+    ak_meta(role).has(AkRoleMeta::NAMED_FROM_CONTENT)
 }
 
 /// Roles whose items carry a selected state (UIA SelectionItem, AX selected).
 pub(crate) fn selectable_item(role: Role) -> bool {
-    ak_meta(role).selectable_item
+    ak_meta(role).has(AkRoleMeta::SELECTABLE_ITEM)
 }
 
 /// Roles where `El::checked` maps to selection (AccessKit `selected`, ARIA `aria-selected`)
@@ -483,12 +537,12 @@ pub(crate) fn checked_as_selected(role: Role) -> bool {
 /// button, switch, tab and option one leaf (ARIA's "children presentational"), and a link's or a
 /// menu item's text is its name.
 pub(crate) fn leaf_control(role: Role) -> bool {
-    ak_meta(role).leaf_control
+    ak_meta(role).has(AkRoleMeta::LEAF_CONTROL)
 }
 
 /// Roles that take their name from the text inside them through AccessKit itself.
 pub(crate) fn named_by_accesskit(role: Role) -> bool {
-    ak_meta(role).named_by_accesskit
+    ak_meta(role).has(AkRoleMeta::NAMED_BY_ACCESSKIT)
 }
 
 /// Container roles that own an ordered set of items (`size_of_set` / ARIA `aria-setsize`),
@@ -562,7 +616,10 @@ pub(crate) fn table_container(role: Role) -> bool {
 /// exposed as `aria-modal`, and when opened as an anchored [`El::modal`](crate::El::modal)
 /// keep their trigger and enclosing modal readable (inert to actions) in the accessibility tree.
 pub(crate) fn popup_modal(role: Role) -> bool {
-    matches!(role, Role::Menu | Role::ListBox | Role::Tree | Role::Grid | Role::TreeGrid)
+    matches!(
+        role,
+        Role::Menu | Role::ListBox | Role::Tree | Role::Grid | Role::TreeGrid
+    )
 }
 
 /// The ARIA role a browser's reader knows for an AccessKit role, for the web focus proxy.
@@ -575,12 +632,10 @@ pub(crate) fn name(role: Role) -> String {
     let debug = format!("{role:?}");
     let mut out = String::with_capacity(debug.len() + 4);
     for (i, c) in debug.chars().enumerate() {
-        if c.is_ascii_uppercase() {
-            if i > 0 { out.push('-'); }
-            out.push(c.to_ascii_lowercase());
-        } else {
-            out.push(c);
+        if i > 0 && c.is_ascii_uppercase() {
+            out.push('-');
         }
+        out.push(c.to_ascii_lowercase());
     }
     out
 }

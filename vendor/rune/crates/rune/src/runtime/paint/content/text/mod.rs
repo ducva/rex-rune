@@ -11,42 +11,42 @@ use super::{clip::band_line_range, icon::IconPaint, *};
 
 /// Shared per-leaf geometry and paint state across text setup, field overlays, decorations and
 /// glyph emission.
-pub(super) struct TextLeaf {
-    pub(super) i: usize,
-    pub(super) text_start: usize,
-    pub(super) s: f32,
-    pub(super) srgb: bool,
-    pub(super) now: f64,
-    pub(super) r: [f32; 4],
-    pub(super) o: f32,
-    pub(super) color: Color,
-    pub(super) tk: f32,
-    pub(super) raster: f32,
-    pub(super) scale_motion: ScaleMotion,
-    pub(super) gliding: bool,
-    pub(super) resting_image: bool,
-    pub(super) place_masks: bool,
-    pub(super) direct: bool,
-    pub(super) ins: [f32; 4],
-    pub(super) x0: f32,
-    pub(super) x1: f32,
-    pub(super) y0: f32,
-    pub(super) y1: f32,
-    pub(super) origin: [f32; 2],
-    pub(super) rest_origin: [f32; 2],
-    pub(super) still_origin: Option<[f32; 2]>,
-    pub(super) glide: [f32; 2],
-    pub(super) off: [f32; 2],
-    pub(super) clip: [f32; 4],
-    pub(super) fade: [f32; 4],
-    pub(super) shown: [f32; 2],
-    pub(super) shown_x: [f32; 2],
-    pub(super) text_fades: bool,
-    pub(super) input_caret: Option<[f32; 4]>,
-    pub(super) caret: Option<[f32; 4]>,
-    pub(super) selected_ink: Option<(usize, usize, [f32; 4])>,
-    pub(super) rows: std::ops::Range<f32>,
-    pub(super) inline_image_wake: Option<f64>,
+pub(in crate::runtime::paint) struct TextLeaf {
+    pub(in crate::runtime::paint) i: usize,
+    pub(in crate::runtime::paint) text_start: usize,
+    pub(in crate::runtime::paint) s: f32,
+    pub(in crate::runtime::paint) srgb: bool,
+    pub(in crate::runtime::paint) now: f64,
+    pub(in crate::runtime::paint) r: [f32; 4],
+    pub(in crate::runtime::paint) o: f32,
+    pub(in crate::runtime::paint) color: Color,
+    pub(in crate::runtime::paint) tk: f32,
+    pub(in crate::runtime::paint) raster: f32,
+    pub(in crate::runtime::paint) scale_motion: ScaleMotion,
+    pub(in crate::runtime::paint) gliding: bool,
+    pub(in crate::runtime::paint) resting_image: bool,
+    pub(in crate::runtime::paint) place_masks: bool,
+    pub(in crate::runtime::paint) direct: bool,
+    pub(in crate::runtime::paint) ins: [f32; 4],
+    pub(in crate::runtime::paint) x0: f32,
+    pub(in crate::runtime::paint) x1: f32,
+    pub(in crate::runtime::paint) y0: f32,
+    pub(in crate::runtime::paint) y1: f32,
+    pub(in crate::runtime::paint) origin: [f32; 2],
+    pub(in crate::runtime::paint) rest_origin: [f32; 2],
+    pub(in crate::runtime::paint) still_origin: Option<[f32; 2]>,
+    pub(in crate::runtime::paint) glide: [f32; 2],
+    pub(in crate::runtime::paint) off: [f32; 2],
+    pub(in crate::runtime::paint) clip: [f32; 4],
+    pub(in crate::runtime::paint) fade: [f32; 4],
+    pub(in crate::runtime::paint) shown: [f32; 2],
+    pub(in crate::runtime::paint) shown_x: [f32; 2],
+    pub(in crate::runtime::paint) text_fades: bool,
+    pub(in crate::runtime::paint) input_caret: Option<[f32; 4]>,
+    pub(in crate::runtime::paint) caret: Option<[f32; 4]>,
+    pub(in crate::runtime::paint) selected_ink: Option<(usize, usize, [f32; 4])>,
+    pub(in crate::runtime::paint) rows: std::ops::Range<f32>,
+    pub(in crate::runtime::paint) inline_image_wake: Option<f64>,
 }
 
 impl RuntimeCore {
@@ -102,7 +102,8 @@ impl RuntimeCore {
                 return None;
             };
             let flow = laid.view();
-            let ins = n.inset.map(|v| v * zk * s);
+            let raw_ins = self.tree.tables.node_inset(n);
+            let ins = raw_ins.map(|v| v * zk * s);
             let zr = if cover.is_none() && n.input.is_none() && ((sc - 1.0).abs() <= 1e-5 || moving_to_one) {
                 [zr[0] + exact_off[0], zr[1] + exact_off[1], zr[2] + exact_off[0], zr[3] + exact_off[1]]
             } else {
@@ -115,7 +116,7 @@ impl RuntimeCore {
                 text_y(spec, y0, y1, text_height(spec, flow, s) * tk),
             ];
             let still_origin = still_r.map(|sr| {
-                let sins = n.inset.map(|v| v * raster * s);
+                let sins = raw_ins.map(|v| v * raster * s);
                 let (sx0, sx1) = (sr[0] + sins[0], sr[2] - sins[2]);
                 let (sy0, sy1) = (sr[1] + sins[1], sr[3] - sins[3]);
                 [
@@ -196,6 +197,9 @@ impl RuntimeCore {
         self.paint_selectable_text(&mut leaf, sel_ranges, mark_ranges);
         self.paint_text_glyphs(&leaf, &link_fx, glyph_count);
         self.paint_text_carets(&leaf);
+        if self.paint.is_capturing_retained() {
+            self.record_captured_text_coverage(&leaf);
+        }
         if let Some(at) = leaf.inline_image_wake {
             self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
         }
@@ -222,25 +226,45 @@ impl RuntimeCore {
         });
         let fx_bleed_px = if has_fx { spec.effect_bleed_pt() * s } else { 0.0 };
         let lands = self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()));
+        let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
+        let tabular = n.cold.get().and_then(|c| c.tabular_layout.as_deref());
+        let secret = spec.redacted || n.input.as_ref().is_some_and(|inp| inp.edit.is_secure());
+        let em = if spec.spans.proof().is_paint_only() {
+            spec.style.size.max(spec.style.line_px())
+        } else {
+            spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max)
+        };
+        let settled_reveal_fade = reveal.filter(|_| {
+            matches!(laid, crate::text::TextLayout::Paragraphs(_))
+                && n.input.is_none()
+                && n.elided.is_none()
+                && tabular.is_none()
+                && n.run_layout.is_none()
+                && !secret
+                && link_fx.is_empty()
+                && !has_hl_fg
+                && selected_ink.is_none()
+                && !has_grad
+                && !has_fx
+                && scale_motion == ScaleMotion::Still
+                && glide == [0.0; 2]
+                && !lands
+                && !place_masks
+                && !direct
+                && has_plain_paragraph_bytes(spec)
+        });
         let packed_fade = crate::render::pack_fade(fade, clip, clip);
+        let color_spans = spec.spans.as_color_spans();
+        let color_spans_disjoint = spec.spans.proof().is_sorted_disjoint();
+        let mut piece_color_scratch: Vec<crate::text::ColorSpan> = Vec::new();
         for piece in flow.pieces_in(leaf.rows.start, leaf.rows.end) {
             let layout = piece.layout;
-            let spans_here = piece.spans(&spec.spans);
-            let drawn_spans = n.elided.map(|e| e.spans(&spans_here));
-            let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
-            self.paint.glyph_scratch.clear();
-            self.text.set_glyph_inks(color, spans);
             let origin = [rest_origin[0] + piece.x * tk, rest_origin[1] + piece.y * tk];
-            self.text.set_glide(glide);
             let r_origin = match (scale_motion, leaf.still_origin) {
                 (ScaleMotion::Still, _) => origin,
                 (ScaleMotion::Moving, Some(so)) => [so[0] + piece.x * raster, so[1] + piece.y * raster],
                 _ => [0.0, 0.0],
             };
-            let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
-            let mut copied = false;
-            let mut quads = None;
-            let em = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max);
             let band = if tk > 1e-4 {
                 let pad = 2.0 * em * s + fx_bleed_px + 2.0 / raster.max(1e-4);
                 (shown[0] - origin[1]) / tk - pad..(shown[1] - origin[1]) / tk + pad
@@ -250,11 +274,130 @@ impl RuntimeCore {
             let piece_lines = piece.line_range();
             let (band_lo, band_hi) = band_line_range(layout, &band);
             let vis_lines = band_lo.max(piece_lines.start)..band_hi.min(piece_lines.end);
-            let tabular = n.cold.get().and_then(|c| c.tabular_layout.as_deref());
             if vis_lines.is_empty() && n.run_layout.is_none() && tabular.is_none() {
-                self.text.set_glide([0.0; 2]);
                 continue;
             }
+            let piece_reveal = if settled_reveal_fade.is_some_and(|fade_rev| {
+                is_settled_reveal_piece(&piece, spec.content_str(), fade_rev)
+            }) {
+                None
+            } else {
+                reveal
+            };
+            let bytes = piece_reveal.is_some() || !link_fx.is_empty() || has_hl_fg || selected_ink.is_some();
+            let run_advance = match (n.run_layout.as_deref(), &spec.cold.advance_in) {
+                (Some(r), Some((_, at))) => r.x(*at).map(|x| (r, *at, x)),
+                _ => None,
+            };
+            let shared = piece.shared.or(laid.single());
+            let still = scale_motion == ScaleMotion::Still
+                && glide == [0.0; 2]
+                && !bytes
+                && !place_masks
+                && !has_fx
+                && !has_grad
+                && !lands;
+            let mut quads = None;
+            if run_advance.is_none()
+                && let Some(l) = shared.filter(|_| still && !direct && !secret)
+                && let Some(layout_id) = self.text.layout_id(l)
+            {
+                use std::hash::{Hash, Hasher};
+                // Relies on every `set_glide` caller resetting glide to `[0.0; 2]` on exit (`still` requires zero glide).
+                let emit_key = self.text.emit_key();
+                let missed_before = self.text.atlas.missed();
+                let band_key = (vis_lines.start, vis_lines.end);
+                let mut h = rune_motion::Fx::default();
+                (band_key, [tk, raster, s].map(f32::to_bits)).hash(&mut h);
+                (premul(color, o, srgb).map(f32::to_bits), color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), srgb, emit_key).hash(&mut h);
+                tabular.map_or(0u64, crate::text::TabularGlyphs::value_id).hash(&mut h);
+                let map_elide = |start: u32, end: u32| match n.elided {
+                    Some(e) => {
+                        let (a, b) = e.mark(start as usize, end as usize, false);
+                        (a as u32, b as u32)
+                    }
+                    None => (start, end),
+                };
+                if let Some(cspans) = color_spans {
+                    hash_piece_color_spans(
+                        &piece,
+                        cspans,
+                        color_spans_disjoint,
+                        &mut h,
+                        map_elide,
+                        |c| premul(c, o, srgb).map(f32::to_bits),
+                    );
+                } else {
+                    piece.hash_span_colors(
+                        &spec.spans,
+                        &mut h,
+                        map_elide,
+                        |c| premul(c, o, srgb).map(f32::to_bits),
+                    );
+                }
+                let key = h.finish();
+                let text_sys = &mut self.text;
+                let instances = &mut self.instances;
+                let paint = &mut self.paint;
+                let (text_quads, keep, pages_scratch) = (&mut paint.text_quads, &mut paint.keep, &mut paint.pages_scratch);
+                match text_quads.get(n.id, piece.index, layout_id, key, origin, clip, tk, raster) {
+                    Some(d) => {
+                        *glyph_count += d.emit_into(instances, &mut keep.cycles, clip, packed_fade);
+                        d.pages.iter().for_each(|&(page, texels)| text_sys.touch_quad(page, texels));
+                        #[cfg(test)]
+                        {
+                            paint.quads_copied += 1;
+                        }
+                        continue;
+                    }
+                    None => {
+                        let margin = (2.0 * em * s + 4.0).max(16.0);
+                        let ltr_unindented = spec.cold.text_indent >= 0.0
+                            && !spec.cold.has_negative_line_layout()
+                            && !layout.is_rtl()
+                            && crate::runtime::commit::text_layout::line_alignment(spec) == parley::Alignment::Start;
+                        let lead = band_pen_lead(layout, band_key);
+                        quads = Some(((n.id, piece.index), layout_id, (key, margin, lead, ltr_unindented, em, emit_key, missed_before), instances.len()));
+                        pages_scratch.clear();
+                    }
+                }
+            }
+            let use_scratch = color_spans.is_none() && !piece.is_whole() && !spec.spans.is_empty();
+            if use_scratch {
+                piece.spans_into(&spec.spans, &mut self.paint.piece_spans_scratch);
+            }
+            let drawn_spans = if color_spans.is_none() {
+                n.elided.map(|e| {
+                    let src = if use_scratch { self.paint.piece_spans_scratch.as_slice() } else { spec.spans.as_slice() };
+                    e.spans(src)
+                })
+            } else {
+                None
+            };
+            if let Some(cspans) = color_spans {
+                let drawn = slice_piece_color_spans(
+                    &piece,
+                    cspans,
+                    color_spans_disjoint,
+                    n.elided.is_some(),
+                    |start, end| match n.elided {
+                        Some(e) => {
+                            let (a, b) = e.mark(start as usize, end as usize, false);
+                            (a as u32, b as u32)
+                        }
+                        None => (start, end),
+                    },
+                    &mut piece_color_scratch,
+                );
+                self.text.set_glyph_color_inks(color, drawn);
+            } else {
+                let spans = drawn_spans.as_deref().unwrap_or_else(|| {
+                    if use_scratch { self.paint.piece_spans_scratch.as_slice() } else { spec.spans.as_slice() }
+                });
+                self.text.set_glyph_inks(color, spans);
+            }
+            self.paint.glyph_scratch.clear();
+            self.text.set_glide(glide);
             if has_grad {
                 self.paint.text_quads.remove(n.id, piece.index);
             }
@@ -271,7 +414,7 @@ impl RuntimeCore {
                         r_origin,
                         band: band.clone(),
                         lines: vis_lines.clone(),
-                        reveal,
+                        reveal: piece_reveal,
                     };
                     effects::paint_text_effects(
                         leaf,
@@ -286,81 +429,26 @@ impl RuntimeCore {
                     self.paint.glyph_scratch.clear();
                 }
             }
-            let zoom = if let (Some(r), Some((_, at))) = (&n.run_layout, &spec.cold.advance_in)
-                && let Some(x) = r.x(*at)
-            {
+            let zoom = if let Some((r, at, x)) = run_advance {
                 let cell = [r_origin[0] - x * raster, r_origin[1]];
-                self.text.glyphs_in_scaled(r, *at, cell, raster, &mut self.paint.glyph_scratch);
+                self.text.glyphs_in_scaled(r, at, cell, raster, &mut self.paint.glyph_scratch);
                 if place_masks {
                     let mut masks = Vec::new();
                     self.text.set_emit(crate::text::outline::Emit::Atlas);
-                    self.text.glyphs_in_scaled(r, *at, cell, raster, &mut masks);
+                    self.text.glyphs_in_scaled(r, at, cell, raster, &mut masks);
                     self.text.set_emit(crate::text::outline::Emit::Outline);
                 }
                 tk / raster
             } else {
-                let margin = (2.0 * em * s + 4.0).max(16.0);
-                let bytes = reveal.is_some() || !link_fx.is_empty() || has_hl_fg || selected_ink.is_some();
-                let secret = spec.redacted || n.input.as_ref().is_some_and(|inp| inp.edit.is_secure());
                 if secret {
                     self.paint.text_quads.remove(n.id, piece.index);
                 }
-                let shared = piece.shared.or(laid.single());
-                let still = scale_motion == ScaleMotion::Still
-                    && glide == [0.0; 2]
-                    && !bytes
-                    && !place_masks
-                    && !has_fx
-                    && !has_grad
-                    && !lands;
-                let emit_key = self.text.emit_key();
-                if let Some(l) = shared.filter(|_| still && !direct && !secret)
-                    && let Some(layout_id) = self.text.layout_id(l)
-                {
-                    use std::hash::{Hash, Hasher};
-                    let band_key = (vis_lines.start, vis_lines.end);
-                    let mut h = rune_motion::Fx::default();
-                    (band_key, [tk, raster, s].map(f32::to_bits)).hash(&mut h);
-                    (premul(color, o, srgb).map(f32::to_bits), color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), srgb, emit_key).hash(&mut h);
-                    tabular.map_or(0u64, crate::text::TabularGlyphs::value_id).hash(&mut h);
-                    spans.len().hash(&mut h);
-                    for sp in spans.iter() {
-                        (sp.start, sp.end, sp.color.map(|c| premul(c, o, srgb).map(f32::to_bits))).hash(&mut h);
-                    }
-                    let key = h.finish();
-                    let text_sys = &mut self.text;
-                    let instances = &mut self.instances;
-                    let paint = &mut self.paint;
-                    let (text_quads, keep, pages_scratch) = (&mut paint.text_quads, &mut paint.keep, &mut paint.pages_scratch);
-                    match text_quads.get(n.id, piece.index, layout_id, key, origin, clip, tk, raster) {
-                        Some(d) => {
-                            *glyph_count += d.emit_into(instances, &mut keep.cycles, clip, packed_fade);
-                            d.pages.iter().for_each(|&(page, texels)| text_sys.touch_quad(page, texels));
-                            copied = true;
-                            #[cfg(test)]
-                            {
-                                paint.quads_copied += 1;
-                            }
-                        }
-                        None => {
-                            let ltr_unindented = spec.cold.text_indent >= 0.0
-                                && !spec.cold.has_negative_line_layout()
-                                && !layout.is_rtl()
-                                && crate::runtime::commit::text_layout::line_alignment(spec) == parley::Alignment::Start;
-                            let lead = band_pen_lead(layout, band_key);
-                            quads = Some(((n.id, piece.index), layout_id, (key, margin, lead, ltr_unindented, em, emit_key), instances.len()));
-                            pages_scratch.clear();
-                        }
-                    }
-                }
-                if !copied {
-                    if let Some(tab) = tabular {
-                        self.text.glyphs_for_tabular(tab, r_origin, raster, bytes, band.clone(), &mut self.paint.glyph_scratch);
-                    } else {
-                        match shared.filter(|_| !direct && !secret) {
-                            Some(l) => self.text.glyphs_in_lines_cached(l, vis_lines.clone(), r_origin, raster, bytes, &mut self.paint.glyph_scratch),
-                            None => self.text.glyphs_in_lines(layout, vis_lines.clone(), r_origin, raster, bytes, &mut self.paint.glyph_scratch),
-                        }
+                if let Some(tab) = tabular {
+                    self.text.glyphs_for_tabular(tab, r_origin, raster, bytes, band.clone(), &mut self.paint.glyph_scratch);
+                } else {
+                    match shared.filter(|_| !direct && !secret) {
+                        Some(l) => self.text.glyphs_in_lines_cached(l, vis_lines.clone(), r_origin, raster, bytes, &mut self.paint.glyph_scratch),
+                        None => self.text.glyphs_in_lines(layout, vis_lines.clone(), r_origin, raster, bytes, &mut self.paint.glyph_scratch),
                     }
                 }
                 if place_masks && !secret {
@@ -394,6 +482,24 @@ impl RuntimeCore {
             let mut cull = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             let inst_start = quads.map_or(0, |q| q.3);
+            let drawn_colors = color_spans.map(|cspans| {
+                if piece.is_whole() && n.elided.is_none() {
+                    cspans
+                } else {
+                    piece_color_scratch.as_slice()
+                }
+            });
+            let spans = drawn_spans.as_deref().unwrap_or_else(|| {
+                if use_scratch { self.paint.piece_spans_scratch.as_slice() } else { spec.spans.as_slice() }
+            });
+            let span_color = |ink: u32| -> Option<Color> {
+                let idx = (ink as usize).checked_sub(1)?;
+                if let Some(cs) = drawn_colors {
+                    cs.get(idx).map(|sp| sp.color)
+                } else {
+                    spans.get(idx).and_then(|sp| sp.color)
+                }
+            };
             for q in if lands { &[][..] } else { &self.paint.glyph_scratch[..] } {
                 let [x0, y0] = if zoom == 1.0 && origin == r_origin { [q.rect[0], q.rect[1]] } else {
                     std::array::from_fn(|k| origin[k] + (q.rect[k] - r_origin[k]) * zoom)
@@ -403,7 +509,7 @@ impl RuntimeCore {
                 self.paint.keep.cycles.glyph([x0, y0, x1, y1], !out);
                 if cacheable {
                     let mut f = base;
-                    if q.ink > 0 && let Some(c) = spans.get(q.ink as usize - 1).and_then(|sp| sp.color) {
+                    if let Some(c) = span_color(q.ink) {
                         f = premul(c, o, srgb);
                     }
                     let mut g = blend::glyph(q, f, clip, fade);
@@ -432,28 +538,32 @@ impl RuntimeCore {
                 }
                 if out { continue; }
                 let mut override_color: Option<[f32; 4]> = None;
-                if q.ink > 0 && let Some(c) = spans.get(q.ink as usize - 1).and_then(|sp| sp.color) {
+                if let Some(c) = span_color(q.ink) {
                     override_color = Some(premul(c, o, srgb));
                 }
-                let cbyte = piece.content(q.byte as usize);
-                if let Some((a, b, c)) = selected_ink && (a..b).contains(&cbyte) {
-                    override_color = Some(c);
-                }
-                if has_hl_fg
-                    && let Some(c) = spec.cold.highlights.iter().rev().find_map(|h| {
-                        let (a, b) = n.elided.map_or((h.start as usize, h.end as usize), |e| e.mark(h.start as usize, h.end as usize, false));
-                        (a..b).contains(&cbyte).then_some(h.fg).flatten()
-                    })
-                {
-                    override_color = Some(premul(c, o, srgb));
-                }
-                if !link_fx.is_empty() && let Some(c) = link_fx.glyph_color(cbyte as u32) {
-                    override_color = Some(premul(c, o, srgb));
-                }
-                let reveal_a = if let Some(fade_rev) = reveal {
-                    let a = fade_rev.alpha(cbyte as u32, self.scene.store().node_time(n.id));
-                    if a <= 0.0 { continue; }
-                    a
+                let reveal_a = if bytes {
+                    let cbyte = piece.content(q.byte as usize);
+                    if let Some((a, b, c)) = selected_ink && (a..b).contains(&cbyte) {
+                        override_color = Some(c);
+                    }
+                    if has_hl_fg
+                        && let Some(c) = spec.cold.highlights.iter().rev().find_map(|h| {
+                            let (a, b) = n.elided.map_or((h.start as usize, h.end as usize), |e| e.mark(h.start as usize, h.end as usize, false));
+                            (a..b).contains(&cbyte).then_some(h.fg).flatten()
+                        })
+                    {
+                        override_color = Some(premul(c, o, srgb));
+                    }
+                    if !link_fx.is_empty() && let Some(c) = link_fx.glyph_color(cbyte as u32) {
+                        override_color = Some(premul(c, o, srgb));
+                    }
+                    if let Some(fade_rev) = piece_reveal {
+                        let a = fade_rev.alpha(cbyte as u32, self.scene.store().node_time(n.id));
+                        if a <= 0.0 { continue; }
+                        a
+                    } else {
+                        1.0
+                    }
                 } else {
                     1.0
                 };
@@ -484,10 +594,11 @@ impl RuntimeCore {
                     .map(|g| zoom_glyph(g, origin, r_origin, zoom)));
                 *glyph_count += 1;
             }
-            if let Some(((node, piece_index), layout_id, (key, margin, lead, ltr_unindented, em, emit_key), start)) = quads {
+            if let Some(((node, piece_index), layout_id, (key, margin, lead, ltr_unindented, em, emit_key, missed_before), start)) = quads {
                 if cacheable {
                     let max_em_px = if self.text.atlas.lcd { 128.0 } else { 384.0 };
                     let complete = self.text.atlas.page_count() < 8
+                        && self.text.atlas.missed() == missed_before
                         && em * s * raster <= max_em_px
                         && self.text.emit_key() == emit_key;
                     let meta = quads::QuadMeta { key, origin, cull, bounds, margin, lead, ltr_unindented };
@@ -520,3 +631,149 @@ fn band_pen_lead(layout: &parley::Layout<crate::text::Ink>, (lo, hi): (usize, us
     }
     [if min_x < 0.0 { -min_x + 1.0 / 256.0 } else { 0.0 }, (-min_y).max(0.0)]
 }
+
+/// Whether `uncopied` records any 3-byte UAX #9 isolate mark (`U+2066..=U+2069`) inserted into
+/// `content` by [`TextSpec::apply_isolates`].
+#[inline]
+fn has_applied_isolate_marks(content: &str, uncopied: &[(u32, u32)]) -> bool {
+    uncopied.iter().any(|&(a, b)| {
+        b.saturating_sub(a) == 3
+            && content
+                .get(a as usize..b as usize)
+                .is_some_and(|s| matches!(s, "\u{2066}" | "\u{2067}" | "\u{2068}" | "\u{2069}"))
+    })
+}
+
+/// Whether `spec` has no pills, inline replacements, widgets, or synthetic display/bidi byte
+/// mappings that could decouple a shaped paragraph's bytes from `spec.content_str()`.
+#[inline]
+fn has_plain_paragraph_bytes(spec: &TextSpec) -> bool {
+    if spec.is_input_plain_content() || spec.case().is_some() {
+        return false;
+    }
+    let Some(rare) = spec.cold.get().and_then(|c| c.rare.get()) else {
+        return true;
+    };
+    rare.source.is_none()
+        && rare.positioned.is_none()
+        && rare.live.is_none()
+        && rare.advance_in.is_none()
+        && !rare.text_columns.is_active()
+        && rare.pills.is_empty()
+        && rare.inline_boxes.is_empty()
+        && rare.inline_anchors.is_empty()
+        && rare.trailing_last_line.is_none()
+        && rare.line_widgets.is_empty()
+        && rare.case_ranges.is_empty()
+        && rare.concealed.is_empty()
+        && rare.replacements.is_empty()
+        && rare.isolates.is_empty()
+        && rare.soft_breaks.is_empty()
+        && !has_applied_isolate_marks(spec.content.as_str(), &rare.uncopied)
+}
+
+/// Whether `piece` is an independently shaped, non-empty identity-mapped paragraph whose source
+/// bytes `[piece.start, piece.end)` lie strictly before `fade`'s first still-fading unit.
+#[inline]
+fn is_settled_reveal_piece(
+    piece: &crate::text::Piece<'_>,
+    content: &str,
+    fade: crate::runtime::motion::reveal_phase::Fade<'_>,
+) -> bool {
+    piece.is_shaped_identity_paragraph()
+        && piece.end <= content.len()
+        && content.is_char_boundary(piece.start)
+        && content.is_char_boundary(piece.end)
+        && u32::try_from(piece.end)
+            .ok()
+            .is_some_and(|end| fade.first_fading_byte().is_some_and(|first| end <= first))
+}
+
+#[inline]
+fn color_span_window(
+    spans: &[crate::text::ColorSpan],
+    a: usize,
+    b: usize,
+    disjoint: bool,
+) -> &[crate::text::ColorSpan] {
+    if !disjoint {
+        return spans;
+    }
+    let first = spans.partition_point(|s| (s.end as usize) <= a);
+    let rest = &spans[first..];
+    let count = rest.partition_point(|s| (s.start as usize) < b);
+    &rest[..count]
+}
+
+fn hash_piece_color_spans<H: std::hash::Hasher, C: std::hash::Hash>(
+    piece: &crate::text::Piece<'_>,
+    spans: &[crate::text::ColorSpan],
+    disjoint: bool,
+    h: &mut H,
+    mut map_range: impl FnMut(u32, u32) -> (u32, u32),
+    mut map_color: impl FnMut(Color) -> C,
+) {
+    use std::hash::Hash;
+    if piece.is_whole() || spans.is_empty() {
+        spans.len().hash(h);
+        for sp in spans {
+            let (start, end) = map_range(sp.start, sp.end);
+            (start, end, Some(map_color(sp.color))).hash(h);
+        }
+        return;
+    }
+    let (a, b) = (piece.start, piece.end);
+    let window = color_span_window(spans, a, b, disjoint);
+    let count = window.iter().filter(|s| (s.start as usize) < b && a < s.end as usize).count();
+    count.hash(h);
+    if count == 0 {
+        return;
+    }
+    for s in window {
+        if (s.start as usize) < b && a < s.end as usize {
+            let start = piece.shaped((s.start as usize).max(a)) as u32;
+            let end = piece.shaped((s.end as usize).min(b)) as u32;
+            let (start, end) = map_range(start, end);
+            (start, end, Some(map_color(s.color))).hash(h);
+        }
+    }
+}
+
+fn slice_piece_color_spans<'a>(
+    piece: &crate::text::Piece<'_>,
+    spans: &'a [crate::text::ColorSpan],
+    disjoint: bool,
+    is_elided: bool,
+    mut map_range: impl FnMut(u32, u32) -> (u32, u32),
+    scratch: &'a mut Vec<crate::text::ColorSpan>,
+) -> &'a [crate::text::ColorSpan] {
+    if spans.is_empty() {
+        scratch.clear();
+        return &[];
+    }
+    if piece.is_whole() && !is_elided {
+        return spans;
+    }
+    scratch.clear();
+    if piece.is_whole() {
+        scratch.extend(spans.iter().map(|sp| {
+            let (start, end) = map_range(sp.start, sp.end);
+            crate::text::ColorSpan::new(start, end, sp.color)
+        }));
+        return scratch.as_slice();
+    }
+    let (a, b) = (piece.start, piece.end);
+    let window = color_span_window(spans, a, b, disjoint);
+    for &s in window {
+        if (s.start as usize) < b && a < s.end as usize {
+            let start = piece.shaped((s.start as usize).max(a)) as u32;
+            let end = piece.shaped((s.end as usize).min(b)) as u32;
+            let (start, end) = map_range(start, end);
+            scratch.push(crate::text::ColorSpan::new(start, end, s.color));
+        }
+    }
+    scratch.as_slice()
+}
+
+#[cfg(test)]
+mod reveal_tests;

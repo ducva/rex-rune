@@ -73,7 +73,7 @@ rustPlatform.buildRustPackage {
     lockFile = ../Cargo.lock;
     outputHashes = {
       # All Rune git packages, including the registry patches, share this checkout.
-      "rune-kit-0.0.1" = "sha256-M2x+0Hmevy9YpmlYLv3IStZUHVdvIxswcJhutX9dC5Q=";
+      "rune-kit-0.0.1" = "sha256-oGH8xD+X/aqviU2IVI/pGWM3q5Lo/+LEo9JKLmhpk6M=";
     };
   };
   nativeBuildInputs = [
@@ -110,15 +110,16 @@ rustPlatform.buildRustPackage {
       python3 scripts/connection-only-smoke.py
   '';
 
-  # rune-paint's build script reads six WGSL shaders from its sibling `rune` crate, which the flat
-  # vendor tree lacks. Stage the vendored copies (no Rex patch touches them) where its published
-  # layout keeps them, as upstream's scripts/publish-crates.sh does. The writable vendor copy is
-  # named only until cargoSetupPostPatchHook, which runs after this.
+  # rune-paint's build script reads six WGSL shaders from ../rune-render/src/shaders in Rune's
+  # checkout. In the flat vendor tree, stage them inside rune-paint as upstream's
+  # scripts/publish-crates.sh does. cargoDepsCopy is set until cargoSetupPostPatchHook.
   postPatch = ''
-    paint="''${cargoDepsCopy:?}/rune-paint-0.0.1"
+    vendor="''${cargoDepsCopy:?}"
+    paint="$vendor/rune-paint-0.0.1"
+    shaders="$vendor/rune-render-0.0.1/src/shaders"
     mkdir -p "$paint/shaders"
     for shader in clip shader outline layer_blur backdrop_blur backdrop_composite; do
-      cp "vendor/rune/crates/rune/src/shaders/$shader.wgsl" "$paint/shaders/"
+      cp "$shaders/$shader.wgsl" "$paint/shaders/"
     done
   '';
 

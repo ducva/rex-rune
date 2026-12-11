@@ -75,6 +75,23 @@ impl RuntimeCore {
         self.wake_for_motion(at);
     }
 
+    /// Arms or slides the dedicated scroll hover/nudge hold wake (`scroll_hold_wake`) without
+    /// disturbing unrelated caret-blink, ambient-loop, or animated-image wakes.
+    pub(in crate::runtime) fn wake_for_scroll_hold(&mut self, due: Option<f64>) {
+        let Some(due) = due else {
+            self.motion.set_scroll_hold_wake(None);
+            return;
+        };
+        self.paint.note_cycle_other_deadline();
+        if !self.frame.live.visible() || self.time_scale <= 0.0 {
+            self.motion.set_scroll_hold_wake(None);
+            return;
+        }
+        let at = self.t + (due - self.clock).max(0.0) * self.time_scale as f64;
+        let wake = self.clock + (at - self.t).max(0.0) / self.time_scale as f64;
+        self.motion.set_scroll_hold_wake(Some((wake, at)));
+    }
+
     pub(in crate::runtime) fn catch_up_motion(&mut self, dt: f64) {
         let step = dt * self.time_scale as f64;
         self.t += step;
@@ -106,6 +123,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn step_motion(&mut self, app: &mut dyn AppDriver, dt: f64, instant_scroll: bool) -> bool {
+        self.land_carried_interaction();
         self.motion.loops_stepped();
         let manual = app.playground_mut().map_or(0.0, crate::runtime::driver::PlaygroundDriver::take_step);
         let step = if manual > 0.0 { manual } else { dt * self.time_scale as f64 };
@@ -125,7 +143,7 @@ impl RuntimeCore {
         let out = self.scene.frame();
         let (out_animating, exited) = (out.animating, !out.exited.is_empty());
         let mut animating = out_animating;
-        // Tracks that only wait for a delayed start (`El::enter_delay`, a delayed `Anim`)
+        // Tracks that only wait for a delayed start (`El::enter_delay`, `El::exit_delay`, a delayed `Anim`)
         // draw nothing new until it: sleep, and wake for it after the build.
         let mut waits = if animating { self.scene.store().waiting_until() } else { None };
         if waits.is_some() { animating = false; }
@@ -133,13 +151,21 @@ impl RuntimeCore {
         if exited {
             self.prune_exited();
         }
+        let mut live_size_ran = false;
         if self.frame.live_size_springs {
             let anim_size = self.apply_animated_live_sizes(app);
-            if self.finish_live_size_in_motion(app, anim_size, &mut animating, &mut sources) {
+            live_size_ran = self.finish_live_size_in_motion(app, anim_size, &mut animating, &mut sources);
+            if live_size_ran {
                 self.scene.present();
             }
         }
         land_group_fades(&mut self.scene, &mut self.tree.nodes, &self.tree.node_index);
+        let shadow_landed = land_shadow_fades(&mut self.scene, &mut self.motion.retreating_shadows, &self.tree.node_index);
+        if !shadow_landed.is_empty() {
+            self.paint.record_moved(shadow_landed.iter().copied());
+        }
+        let completions_queued = self.drain_motion_completions();
+        animating |= completions_queued;
         let mut gate_flipped = self.motion.release_settled_gates(&self.scene);
         let (pruned, prune_flipped) = self.motion.prune_landed_flights(&self.scene, self.tracing());
         gate_flipped |= prune_flipped;
@@ -162,8 +188,9 @@ impl RuntimeCore {
         }
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         let growth_anim = self.step_growth(step as f32);
-        let scroll_anim = self.step_scroll(step as f32);
+        let mut scroll_anim = self.step_scroll(step as f32);
         self.settle_stick_bottom_stops(app);
+        scroll_anim |= self.step_glide_reveal(app);
         let (snap_anim, snap_moved) = self.settle_scroll_snaps();
         animating |= source(growth_anim, AnimSource::GROWTH);
         animating |= source(scroll_anim || snap_anim, AnimSource::SCROLL);
@@ -199,9 +226,10 @@ impl RuntimeCore {
         if self.caret_blink_eligible() {
             self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
         }
-        let motion_clean = manual == 0.0 && !out_animating && !exited && !gate_flipped && !pruned
+        let motion_clean = manual == 0.0 && !out_animating && !exited && !completions_queued && !gate_flipped && !pruned
+            && !live_size_ran && !self.frame.live_size_springs
             && waits.is_none() && !growth_anim && !scroll_anim && !snap_anim && !snap_moved && hold_wake.is_none()
-            && !reveals && !told_scroll && !filled_text;
+            && !reveals && !told_scroll && !filled_text && shadow_landed.is_empty();
         if self.try_skip_idle_build(motion_clean) {
             return false;
         }
@@ -239,6 +267,7 @@ impl RuntimeCore {
         animating |= edge.queued;
         animating |= self.laid_drag_edge_scroll();
         self.laid_autoscroll();
+        animating |= self.has_due_scroll_snap();
         self.report_at_bottom();
         animating |= self.report_scroll_snap();
         animating |= self.report_visible_rows();
@@ -267,10 +296,15 @@ impl RuntimeCore {
         animating |= source(self.paint.animated_icons(), AnimSource::ICON_ANIM);
         animating |= source(self.paint.shader_clocks_active(), AnimSource::SHADER_CLOCK);
         animating |= source(self.edit.caret_blink.is_pulsing(), AnimSource::CARET_PULSE);
+        let had_flights = !self.motion.flights().is_empty();
+        let before_flights_len = self.instances.len();
         let flights_active = self.paint.draw_text_flights(
-            self.motion.flights_mut(), &self.tree.nodes, &self.scene, &mut self.text, &mut self.images,
+            self.motion.flights_mut(), &self.tree.nodes, &self.tree.tables, &self.scene, &mut self.text, &mut self.images,
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
         );
+        if had_flights || flights_active || self.instances.len() != before_flights_len {
+            self.paint.fast.invalidate_upload_prefix();
+        }
         animating |= source(flights_active, AnimSource::TEXT_FLIGHT);
         // A launch that lands fast still leaves its input's placeholder fading back in.
         animating |= source(self.motion.launches().placeholder_fading(self.t, self.reduced_motion), AnimSource::TEXT_FLIGHT);
@@ -289,13 +323,104 @@ impl RuntimeCore {
         if let Some(at) = self.paint.icon_anim_wake() { self.wake_for_icon_anim(at); }
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then, taken from the state each frame so a re-arm moves it on.
-        if let Some(due) = hold_wake { self.wake_for_clock(due); }
+        let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
+            .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
+            .flatten();
+        let scroll_hold_wake = [hold_wake, phased_hold_wake]
+            .into_iter()
+            .flatten()
+            .min_by(f64::total_cmp);
+        if scroll_hold_wake.is_some() {
+            self.wake_for_scroll_hold(scroll_hold_wake);
+        }
+        self.note_atlas_miss_recovery();
         self.images.end_frame();
         if self.track_marks {
             self.marks.resize(self.instances.len(), 0);
         }
         self.motion.set_anim_sources(sources);
         self.record_idle_paint_stamp(animating, build_anim);
+        animating
+    }
+
+    /// Schedules one immediate recovery wake when a non-snapshot frame drops glyphs or icons from
+    /// glyph atlas overflow (`Atlas::missed_this_frame`), without spinning if consecutive frames
+    /// still exceed `MAX_OVERFLOW_PAGES`.
+    pub(in crate::runtime) fn note_atlas_miss_recovery(&mut self) {
+        if self.paint.is_snapshot() {
+            return;
+        }
+        let missed_now = self.text.atlas.missed_this_frame();
+        if missed_now && !self.paint.fast.prev_frame_missed_glyphs {
+            self.schedule_wakes([std::time::Duration::ZERO]);
+        }
+        self.paint.fast.prev_frame_missed_glyphs = missed_now;
+    }
+
+    /// Whether a pending or scheduled poll wake is already due at the current clock.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn has_immediate_wake_pending(&self) -> bool {
+        self.frame.pending.has_immediate_wake(self.clock)
+            || self.frame.next_wake_deadline().is_some_and(|t| t <= self.clock)
+    }
+
+    /// Latches any `Live<T>`, `LiveShape`, `Pixels`, or live-size publication that arrived while a
+    /// `Gate::QuietTimer` frame waited in `acquire()` after `step_quiet()`, repainting at
+    /// `dt = 0.0` without re-running `poll()`. Reconciles `pixel_aspect_changed()` first so a
+    /// resized image-dependent picture relayouts before this frame paints.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn latch_post_acquire_live(&mut self, app: &mut dyn AppDriver) -> bool {
+        if !self.live_pending() {
+            return false;
+        }
+        let live_woke = !self.text.async_fallbacks_ready() && self.take_live_wake();
+        let mut aspect_snaps = false;
+        if self.tree.has_pixel_aspect && self.pixel_aspect_changed() {
+            self.commit.relayout = true;
+            let mut tx = Tx { relayout: true, ..Tx::default() };
+            self.commit.set_state_unchanged(!self.commit.dirty && self.commit.commits > 0);
+            let tracing = self.tracing();
+            self.motion.capture_flights(
+                &self.tree.nodes,
+                &self.tree.tables,
+                &mut self.paint,
+                &mut self.text,
+                self.env.scale,
+                self.viewport,
+                self.t,
+                tracing,
+                &mut tx,
+            );
+            self.capture_highlight_read_anchors(&mut tx);
+            self.capture_keeps(&mut tx);
+            tx.unprompted = self.motion.motion_needs_cause();
+            if tx.unprompted {
+                tx.commit = tx.commit.without_input();
+            }
+            aspect_snaps = tx.commit.snaps();
+            self.commit_for(app, &tx, CommitWhy::RELAYOUT);
+            self.apply_keeps(app);
+        }
+        let live_pending = live_woke || self.live_pending();
+        let live_animating = self.latch_live(live_pending);
+        let live_size = self.apply_live_sizes(app);
+        if live_size.needs_virtual_commit {
+            self.commit_virtual_scroll(app, &Tx::default());
+        }
+        self.paint.fast.invalidate_idle();
+        if self.paint.fast.can_reuse_keep_same_frame() {
+            self.paint.advance_keep_frame();
+        }
+        let mut animating = self.step_motion(app, 0.0, aspect_snaps) || live_animating || live_size.layout_reads_moved;
+        if self.paint.has_presenter() {
+            animating |= self.step_retained_present_after_motion();
+        }
+        if live_animating {
+            self.motion.add_anim_sources(AnimSource::LIVE);
+        }
+        let animating = animating && self.time_scale > 0.0;
+        self.animating |= animating;
         animating
     }
 

@@ -29,7 +29,8 @@ impl RuntimeCore {
     /// Whether the focused element (including a scrolled-out virtual input) is `layer` or inside it.
     pub(in crate::runtime) fn focus_inside_layer(&self, layer: usize) -> bool {
         let Some(p) = self.kbd.focus.path() else { return false };
-        let root = self.tree.nodes[layer].path.as_str();
+        let Some(node) = self.tree.nodes.get(layer) else { return false };
+        let root = node.path.as_str();
         p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
     }
 
@@ -55,10 +56,13 @@ impl RuntimeCore {
         };
         // Step through a portal root's logical owner so `on_key_preview` aligns with `key_layer`
         // and `focus_within`, stopping at modal (`allowed`), exiting, or `layer_scope` boundaries.
-        let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| {
-            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent())
+        let len = self.tree.nodes.len();
+        let mut handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
+                .or_else(|| self.tree.nodes.get(j)?.parent())
+                .filter(|&p| p < len)
         })
-            .take(self.tree.nodes.len())
+            .take(len)
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| Some((j, self.tree.nodes[j].focus.key_preview.clone()?)))
             .collect();
@@ -85,14 +89,17 @@ impl RuntimeCore {
     pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let Some(i) = self.focused_index() else { return false };
         if !self.can_focus(i) || self.focused_input().is_some() { return false; }
-        let handlers: Vec<_> = std::iter::successors(Some(i), |&j| {
-            crate::runtime::commit::portal::portal_owner_index(&self.tree, j).or(self.tree.nodes[j].parent())
+        let len = self.tree.nodes.len();
+        let handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
+                .or_else(|| self.tree.nodes.get(j)?.parent())
+                .filter(|&p| p < len)
         })
-            .take(self.tree.nodes.len())
+            .take(len)
             .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| Some((j, self.tree.nodes[j].focus.key.clone()?)))
             .collect();
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[i].flow == crate::el::Flow::Rtl);
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[i].flow() == crate::el::Flow::Rtl);
         let can_target = self.edit.focused_link_id(&self.tree.nodes[i]).is_none();
         let prev_on_focused = tx.key_on_focused;
         let mut took = false;
@@ -112,7 +119,7 @@ impl RuntimeCore {
     /// Runs `layer`'s `El::key_layer` handler, returning whether it consumed `ev`.
     pub(in crate::runtime) fn run_key_layer(&mut self, app: &mut dyn AppDriver, layer: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(f) = self.tree.nodes[layer].handlers.get().and_then(|h| h.key_layer.clone()) else { return false };
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow == crate::el::Flow::Rtl);
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow() == crate::el::Flow::Rtl);
         let prev_on_focused = std::mem::replace(
             &mut tx.key_on_focused,
             self.focused_index() == Some(layer)
@@ -129,7 +136,7 @@ impl RuntimeCore {
     /// Runs `layer`'s `El::key_layer_up` handler, logging and returning whether it consumed `ev`.
     pub(in crate::runtime) fn take_key_layer_up(&mut self, app: &mut dyn AppDriver, layer: usize, ev: &KeyEvent, tx: &mut Tx, secure: bool) -> bool {
         let Some(f) = self.tree.nodes[layer].handlers.get().and_then(|h| h.key_layer_up.clone()) else { return false };
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow == crate::el::Flow::Rtl);
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow() == crate::el::Flow::Rtl);
         let took = Tx::took(f(app.states(), ev, tx), tx);
         tx.key_rtl = rtl;
         if took {
@@ -472,7 +479,7 @@ impl RuntimeCore {
         // With `Cx::option_tab`, Option-Tab (Shift-Option-Tab back) on macOS moves focus as Tab
         // does, through every control whatever the system's Keyboard navigation setting, as
         // Safari's does. Elsewhere Alt+Tab is the system's window switcher.
-        let option_tab = cfg!(target_os = "macos") && self.commit.defaults.option_tab && ev.key == Key::Tab && ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo);
+        let option_tab = (self.kbd.key_platform == crate::KeyPlatform::Mac) && self.commit.defaults.option_tab && ev.key == Key::Tab && ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo);
         if (ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo) && !option_tab { return false; }
         // Activations (dismiss, press, open) fire once per press. Their repeats are consumed so
         // they reach nothing else; navigation below keeps repeating.
@@ -572,7 +579,7 @@ impl RuntimeCore {
         // Left and Right stay with the caret.
         if !self.node_disabled(i) && let Some(step) = self.tree.nodes[i].focus.step.clone() {
             // A right-to-left slider runs from its right: Left raises it.
-            let rtl = self.tree.nodes[i].flow == crate::el::Flow::Rtl;
+            let rtl = self.tree.nodes[i].flow() == crate::el::Flow::Rtl;
             let field = self.tree.nodes[i].input.is_some();
             let delta = match ev.key {
                 Key::Left if !field => Some(if rtl { 1 } else { -1 }),
@@ -605,7 +612,7 @@ impl RuntimeCore {
             if !items.is_empty() {
                 let vertical = VERTICAL_ROLES.contains(&self.tree.nodes[g].role());
                 // A right-to-left row's first item is at its right: Left goes on to the next.
-                let (back, ahead) = if self.tree.nodes[g].flow == crate::el::Flow::Rtl { (Key::Right, Key::Left) } else { (Key::Left, Key::Right) };
+                let (back, ahead) = if self.tree.nodes[g].flow() == crate::el::Flow::Rtl { (Key::Right, Key::Left) } else { (Key::Left, Key::Right) };
                 let backward = matches!(ev.key, Key::Up) || (!vertical && ev.key == back);
                 let forward = matches!(ev.key, Key::Down) || (!vertical && ev.key == ahead);
                 let pos = items.iter().position(|&j| j == i);

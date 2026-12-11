@@ -233,7 +233,7 @@ impl Client {
                 }
             }
         }
-        if let Some(target) = pending.paste { self.read_for(paste_purpose(rt, target)); }
+        for paste in pending.pastes { self.read_for(paste_queued_purpose(rt, paste)); }
         for id in pending.reads { self.read_for(Purpose::Read(id)); }
         for id in pending.format_lists {
             if self.sender.send(Reply::Formats { id, formats: Vec::new() }).is_ok() { (self.wake)(); }
@@ -281,6 +281,8 @@ fn web_png(value: Option<wasm_bindgen::JsValue>) -> Option<ClipboardImage> {
     ClipboardImage::from_png(bytes.to_vec())
 }
 
+#[cold]
+#[inline(never)]
 fn js_error_message(err: &wasm_bindgen::JsValue) -> String {
     js_sys::Reflect::get(err, &"message".into())
         .ok()

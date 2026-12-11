@@ -5,16 +5,21 @@ use super::source::ColdMeta;
 use super::*;
 use crate::runtime::types::NodeRare;
 
-#[inline(always)]
+#[inline]
 fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
     meta.custom_role.is_some()
         || meta.trace_namespace.is_some()
+        || meta.window_drag != crate::el::WindowDrag::None
+        || meta.ime_purpose != crate::ImePurpose::Normal
+        || meta.motion_overflow.is_some()
+        || meta.hover_within_overflow.is_some()
         || meta.pixel_aspect.is_some()
         || meta.aspect_fit.is_some()
         || meta.input.is_some()
+        || meta.scroll_chrome.is_some()
 }
 
-#[inline(always)]
+#[inline]
 fn needs_node_cold_core(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
     meta.memo.is_some()
         || !meta.focus.is_empty()
@@ -32,7 +37,7 @@ fn needs_node_cold_core(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || c.trailing_space_on_double_click.is_some()
 }
 
-#[inline(always)]
+#[inline]
 fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
     let base = needs_node_rare_meta(meta)
         || c.trace_name.is_some()
@@ -73,7 +78,8 @@ fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
     base
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
     let rare = if needs_node_rare_meta(&meta) {
         crate::cold::Cold::from_owned(NodeRare {
@@ -120,6 +126,12 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             help_anchor: None,
             data: Vec::new(),
             retained_layer: None,
+            window_drag: meta.window_drag,
+            ime_purpose: meta.ime_purpose,
+            motion_overflow: meta.motion_overflow,
+            hover_within_overflow: meta.hover_within_overflow,
+            inset_overflow: None,
+            scroll_chrome: meta.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: None,
         })
@@ -167,6 +179,10 @@ macro_rules! node_cold_from {
         let rare = if $has_rare {
             let mut above = take_field!($mode, $c.above);
             if $m.mirror && let Some(a) = &mut above { crate::el::mirror_anchor(a); }
+            let mut sticky = take_field!($mode, $c.sticky);
+            if $m.mirror_shadows && let Some(st) = &mut sticky {
+                crate::el::mirror_shadows(&mut st.shadows);
+            }
             let matched = take_field!($mode, $c.matched).map(|id| (id, $c.motion));
             crate::cold::Cold::from_owned(NodeRare {
                 custom_role: $m.custom_role,
@@ -198,7 +214,7 @@ macro_rules! node_cold_from {
                 wheel_scrolls: take_field!($mode, $c.wheel_scrolls),
                 stick_bottom_stop: take_field!($mode, $c.stick_bottom_stop),
                 scroll_snap: take_field!($mode, $c.scroll_snap),
-                sticky: take_field!($mode, $c.sticky),
+                sticky,
                 growth: take_field!($mode, $c.growth),
                 glide: $c.glide,
                 pixel_aspect: $m.pixel_aspect,
@@ -212,6 +228,12 @@ macro_rules! node_cold_from {
                 help_anchor: take_field!($mode, $c.help_anchor),
                 data: take_field!($mode, $c.data),
                 retained_layer: take_field!($mode, $c.retained_layer),
+                window_drag: $m.window_drag,
+                ime_purpose: $m.ime_purpose,
+                motion_overflow: $m.motion_overflow,
+                hover_within_overflow: $m.hover_within_overflow,
+                inset_overflow: None,
+                scroll_chrome: $m.scroll_chrome,
                 #[cfg(debug_assertions)]
                 scroll_source: $c.scroll_source,
             })
@@ -239,8 +261,9 @@ macro_rules! node_cold_from {
     }};
 }
 
+#[cold]
 #[inline(never)]
-pub(super) fn pack_cold_owned(cold: crate::cold::Cold<crate::el::ElCold>, meta: ColdMeta) -> crate::cold::Cold<NodeCold> {
+pub(super) fn pack_cold_owned(cold: crate::el::ElColdSlot, meta: ColdMeta) -> crate::cold::Cold<NodeCold> {
     let Some(c_ref) = cold.get() else { return crate::cold::Cold::from_owned(node_cold_meta_only(meta)); };
     let rare = needs_node_rare(c_ref, &meta);
     if !rare && !needs_node_cold_core(c_ref, &meta) { return crate::cold::Cold::default(); }
@@ -248,6 +271,7 @@ pub(super) fn pack_cold_owned(cold: crate::cold::Cold<crate::el::ElCold>, meta: 
     crate::cold::Cold::from_owned(node_cold_from!(move, c, meta, rare))
 }
 
+#[cold]
 #[inline(never)]
 pub(super) fn pack_cold_ref(c: Option<&crate::el::ElCold>, meta: ColdMeta) -> crate::cold::Cold<NodeCold> {
     let Some(c) = c else { return crate::cold::Cold::from_owned(node_cold_meta_only(meta)); };

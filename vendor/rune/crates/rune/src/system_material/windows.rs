@@ -143,6 +143,9 @@ pub(crate) struct MaterialInputs {
     /// the `topmost = false` target slot for an external compositor and disabling Rune's built-in
     /// `windows-system-material` target on this window.
     pub composition_topmost: bool,
+    /// Whether this frame mounts visible `El::native_view` child `HWND`s (promoting `Handover`
+    /// to `topmost = true` would occlude child `HWND`s, so built-in materials fall back).
+    pub has_native_views: bool,
     /// Live Windows effects policy (Transparency effects, Energy/Battery Saver,
     /// `CompositionCapabilities`, High Contrast, Remote Desktop).
     pub effects: EffectsPolicy,
@@ -152,8 +155,9 @@ pub(crate) struct MaterialInputs {
 ///
 /// Returns `true` only when every precondition holds:
 /// 1. window is transparent;
-/// 2. `WindowsWindowOptions::composition_topmost` is `false` (otherwise the caller owns the
-///    `topmost = false` DirectComposition slot);
+/// 2. `WindowsWindowOptions::composition_topmost` is `false` and no visible `El::native_view`
+///    child `HWND`s are mounted (`!has_native_views`, otherwise promoting `Handover` to
+///    `topmost = true` would occlude child `HWND`s);
 /// 3. Windows build >= 22000 (`DWMWA_USE_HOSTBACKDROPBRUSH`);
 /// 4. DX12 DirectComposition swap chain (`DxgiFromVisual`, never `DxgiFromHwnd`);
 /// 5. surface composite alpha is `PreMultiplied`;
@@ -164,7 +168,7 @@ pub(crate) struct MaterialInputs {
 /// 10. the window or overlay holds a live DirectComposition `Handover`;
 /// 11. Windows system effects policy permits host backdrop blur (`effects.allows_blur()`).
 pub(crate) const fn eligible(inputs: MaterialInputs) -> bool {
-    if !inputs.transparent || inputs.composition_topmost {
+    if !inputs.transparent || inputs.composition_topmost || inputs.has_native_views {
         return false;
     }
     let Some(build) = inputs.build else {
@@ -217,7 +221,8 @@ impl ClipKind {
 
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     pub(crate) fn from_env() -> Self {
-        Self::parse(rune_core::env::var("RUNE_WIN_MATERIAL_CLIP").as_deref())
+        static VALUE: std::sync::OnceLock<Self> = std::sync::OnceLock::new();
+        *VALUE.get_or_init(|| Self::parse(rune_core::env::var("RUNE_WIN_MATERIAL_CLIP").as_deref()))
     }
 }
 
@@ -246,7 +251,8 @@ impl TintMode {
 
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     pub(crate) fn from_env() -> Self {
-        Self::parse(rune_core::env::var("RUNE_WIN_MATERIAL_TINT").as_deref())
+        static VALUE: std::sync::OnceLock<Self> = std::sync::OnceLock::new();
+        *VALUE.get_or_init(|| Self::parse(rune_core::env::var("RUNE_WIN_MATERIAL_TINT").as_deref()))
     }
 }
 
@@ -260,7 +266,8 @@ pub(crate) fn parse_bool_env(value: Option<&str>) -> bool {
 /// interfere with `DWMWA_USE_HOSTBACKDROPBRUSH`.
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
 pub(crate) fn overlay_no_layered() -> bool {
-    parse_bool_env(rune_core::env::var("RUNE_WIN_OVERLAY_NO_LAYERED").as_deref())
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| parse_bool_env(rune_core::env::var("RUNE_WIN_OVERLAY_NO_LAYERED").as_deref()))
 }
 
 /// Per-visual geometry and appearance applied to one pooled `SpriteVisual` in physical pixels.
@@ -513,24 +520,16 @@ impl Controller {
         }
     }
 
-    pub(crate) fn mode(&self) -> Mode {
-        self.mode
-    }
+    pub(crate) fn mode(&self) -> Mode { self.mode }
 
     /// Whether elements should omit their fallback fill and cut shadow holes for native visuals.
-    pub(crate) fn native(&self) -> bool {
-        matches!(self.state, State::Active { .. })
-    }
+    pub(crate) fn native(&self) -> bool { matches!(self.state, State::Active { .. }) }
 
     #[cfg(test)]
-    pub(crate) fn state(&self) -> State {
-        self.state
-    }
+    pub(crate) fn state(&self) -> State { self.state }
 
     #[cfg(test)]
-    pub(crate) fn host_availability(&self) -> Option<&probe::HostAvailability> {
-        self.host_availability.as_ref()
-    }
+    pub(crate) fn host_availability(&self) -> Option<&probe::HostAvailability> { self.host_availability.as_ref() }
 
     /// Called after layout/paint (before render) to activate or tear down native backdrop visuals.
     ///

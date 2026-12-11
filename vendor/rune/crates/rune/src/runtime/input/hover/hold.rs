@@ -28,6 +28,10 @@ pub(in crate::runtime) struct HoverHold {
     pub(super) active_alone: Option<NodeId>,
     /// `active_alone` candidate precomputed alongside `flips` during `refresh_hover_for_build`.
     pub(super) pending_alone: Option<NodeId>,
+    /// Pre-commit hover flips carried across a tree-mutating commit (`carry.rs`).
+    pub(super) carried: super::carry::CarriedInteraction,
+    /// Screen-space landing edges (`[x0, y0, x1, y1]` in points) for active matched flights painted this frame.
+    pub(super) flight_rests: Vec<(NodeId, [f32; 4])>,
     #[cfg(test)]
     pub(in crate::runtime) interaction_passes: usize,
 }
@@ -64,6 +68,13 @@ impl HoverHold {
     /// Layout settled: a released hold may hold again.
     pub(super) fn settled(&mut self) {
         if self.hold == Hold::Released { self.hold = Hold::Free; }
+    }
+
+    pub(in crate::runtime) fn rest(&mut self) {
+        use crate::runtime::rest::shrink_vec;
+        shrink_vec(&mut self.shared_hovered, 8);
+        shrink_vec(&mut self.carried.flips, 8);
+        shrink_vec(&mut self.flight_rests, 16);
     }
 }
 
@@ -118,10 +129,20 @@ pub(super) struct Within {
     pub(super) entering: Vec<usize>,
 }
 
-/// Viewport `s` moves content under a still pointer on its own at `now`: a glide, an app's
+/// Viewport `s` moves content under a still pointer from a hand scroll at `now`: a wheel or
+/// trackpad delta's settle hold, a wheel notch's ease, or a fling/trackpad coast.
+pub(super) fn scroll_hand_carries(s: &ScrollState, now: f64) -> bool {
+    s.hand_at(now)
+        || s.mode.wheel().is_some()
+        || matches!(s.x.motion, XMotion::Wheel(_))
+        || s.coast().abs() > 1.0
+        || s.x.coast().abs() > 1.0
+}
+
+/// Viewport `s` moves content under a still pointer at `now`: a glide, a hand scroll, an app's
 /// instant scrolls frame after frame (a glide it steps itself), or slack letting rows down.
-pub(super) fn scroll_carries(s: &ScrollState, now: f64) -> bool {
-    s.glide().is_some() || s.mode.wheel().is_some() || s.x.carried() || s.hold_at(now) || s.slack.moving()
+fn scroll_carries(s: &ScrollState, now: f64) -> bool {
+    s.glide().is_some() || s.x.carried() || s.hold_at(now) || s.slack.moving() || scroll_hand_carries(s, now)
 }
 
 pub(super) fn retain_active_track(scene: &mut Scene, n: &Node, exiting: bool, id: NodeId, changed: &mut bool) -> bool {
@@ -149,7 +170,7 @@ pub(super) fn track_active_id(active: &mut Vec<NodeId>, id: NodeId) {
 }
 
 #[inline]
-fn hover_scale_anim(curves: Option<(Anim, Anim)>, active: bool) -> Anim {
+pub(super) fn hover_scale_anim(curves: Option<(Anim, Anim)>, active: bool) -> Anim {
     match curves {
         Some((enter, exit)) => if active { enter } else { exit },
         None => if active { crate::tok::motion::INSTANT.into() } else { crate::tok::motion::INSTANT_EXIT.into() },
@@ -157,6 +178,53 @@ fn hover_scale_anim(curves: Option<(Anim, Anim)>, active: bool) -> Anim {
 }
 
 impl RuntimeCore {
+    /// Whether a hand scroll should arm its hover-hold timer: a non-touch pointer is inside the
+    /// window and not holding a press or drag.
+    #[inline]
+    pub(in crate::runtime) fn tracks_hand_scroll_hover(&self) -> bool {
+        self.pointer.pos.is_some()
+            && !self.pointer.left()
+            && !self.pointer.is_touch_input()
+            && !self.pointer.press.is_held()
+            && !self.pointer.long_press.has_active_drag()
+            && !self.edit.selectable.phase.dragging()
+    }
+
+    /// Element `i` sits inside a viewport carried by a hand scroll at `self.clock`.
+    pub(super) fn hand_carries(&self, i: usize) -> bool {
+        !self.scroll.scrolls.is_empty()
+            && std::iter::successors(self.tree.nodes[i].parent(), |&k| self.tree.nodes[k].parent())
+                .any(|k| {
+                    let id = self.tree.nodes[k].id;
+                    self.scroll.scrolls.get(&id).is_some_and(|s| {
+                        scroll_hand_carries(s, self.clock) || self.scroll.wheel_phased_carries(id, self.clock)
+                    })
+                })
+    }
+
+    /// Whether a previously hovered element at `prev` stays while hover is held: under a hand
+    /// scroll, what the scroll carried off the pointer lets go now (only keeping `prev` if it is
+    /// still `next`); under layout motion or an app glide, `prev` stays until it leaves the tree
+    /// or turns inert.
+    pub(super) fn held_stays(&self, prev: &str, next: Option<usize>) -> Option<usize> {
+        let i = self.hover_live(prev)?;
+        (next == Some(i) || !self.hand_carries(i)).then_some(i)
+    }
+
+    /// Whether `prev` stays in `hover_within` while hover is held.
+    pub(super) fn within_stays(&self, prev: &str, inside: &[usize]) -> bool {
+        let Some(i) = self.hover_live(prev) else { return false };
+        inside.iter().any(|&j| self.tree.nodes[j].path == prev) || !self.hand_carries(i)
+    }
+
+    /// Whether a hovered link stays under `held`: under a hand scroll, it leaves as soon as the
+    /// link moves out from under the pointer.
+    pub(super) fn link_held_stays(&self, i: usize, cur: &capture::HoveredLink) -> bool {
+        if !self.hand_carries(i) { return true; }
+        let Some((x, y)) = self.pointer.pos else { return false };
+        self.pointer.hovered.as_deref() == Some(cur.path.as_str()) && self.link_at(i, x, y) == Some(cur.link_index)
+    }
+
     /// The innermost `hover_alone` element under the pointer.
     pub(super) fn hovered_alone_in(&self, top: Option<usize>, candidates: &[u32]) -> Option<usize> {
         if !self.tree.has_hover_alone { return None; }
@@ -191,7 +259,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn hover_scale_enabled(&self, i: usize) -> bool {
+    pub(super) fn hover_scale_enabled(&self, i: usize) -> bool {
         self.allowed(i) && !(self.tree.has_disabled && self.node_disabled(i))
     }
 
@@ -223,7 +291,7 @@ impl RuntimeCore {
             && (captured.is_none_or(|p| holds(&n.path, p)) || (prev != 1.0 && pointer_inside));
         let active = on && !self.reduced_motion;
         let target = if active { scale } else { 1.0 };
-        let anim = hover_scale_anim(n.hover_motion(), active);
+        let anim = hover_scale_anim(n.hover_motion(&self.tree.tables), active);
         let now = (!on && !enabled) || (!active && self.reduced_motion);
         Some(Flip { i, id: n.id, on: active, target, anim, changed: prev != target, now, kind: FlipKind::HoverScale })
     }
@@ -250,8 +318,8 @@ impl RuntimeCore {
         let target = if active { scale } else { 1.0 };
         let prev = self.scene.store().target(n.id, P_GROUP_SCALE).unwrap_or(1.0);
         let curves = vc.group_motion.as_deref().copied()
-            .or_else(|| group_idx.and_then(|g| self.tree.nodes[g].hover_motion()))
-            .or_else(|| n.hover_motion());
+            .or_else(|| group_idx.and_then(|g| self.tree.nodes[g].hover_motion(&self.tree.tables)))
+            .or_else(|| n.hover_motion(&self.tree.tables));
         let anim = hover_scale_anim(curves, active);
         let now = (!on && !enabled) || (!active && self.reduced_motion);
         Some(Flip { i, id: n.id, on: active, target, anim, changed: prev != target, now, kind: FlipKind::GroupScale })
@@ -289,7 +357,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    pub(super) fn include_offscreen_group_candidate(&self, i: usize, paint_seen: &[bool]) -> bool {
+    pub(super) fn include_offscreen_group_candidate(&self, i: usize, paint_seen: &crate::runtime::paint::state::BitVec) -> bool {
         let Some(c) = self.tree.nodes[i].vis.cold.get() else { return false };
         c.group_motion.is_some()
             || c.hover_share.is_some()
@@ -297,5 +365,85 @@ impl RuntimeCore {
                 && (self.tree.has_hover_share
                     || self.kbd.focus.keyboard()
                     || self.group_above(i).is_some_and(|g| paint_seen[g])))
+    }
+
+    /// A matched flight drawn under the pointer that also lands under it brings its element
+    /// to the pointer rather than sweeping unrelated content past it.
+    fn flies_to_pointer(&self, k: usize) -> bool {
+        if self.pointer.left() || self.motion.flying.is_empty() || self.pointer.hover_hold.flight_rests.is_empty() {
+            return false;
+        }
+        let Some((x, y)) = self.pointer.pos else { return false };
+        let id = self.tree.nodes[k].id;
+        if !self.motion.flying.iter().any(|f| f.0 == id) {
+            return false;
+        }
+        let Some(&(_, rest)) = self.pointer.hover_hold.flight_rests.iter().find(|&&(fid, _)| fid == id) else {
+            return false;
+        };
+        let Some(&d) = self.paint.drawn.get(k) else { return false };
+        x >= d[0] && x < d[0] + d[2] && y >= d[1] && y < d[1] + d[3]
+            && x >= rest[0] && x < rest[2] && y >= rest[1] && y < rest[3]
+    }
+
+    /// Whether `k`'s `prop::FRAME` spring moves `child` (or `k` itself, when `child` is `None`).
+    fn frame_carries(&self, k: usize, child: Option<usize>) -> bool {
+        let store = self.scene.store();
+        let n = &self.tree.nodes[k];
+        let id = n.id;
+        if !store.is_animating(id, prop::FRAME) { return false; }
+        let Some(c) = child else { return true };
+        let scaled_or_turned = (n.static_scale - 1.0).abs() > 1e-5
+            || (n.scale_track() && self.scene.get(id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
+            || (crate::runtime::paint::build::pose::interaction_scale(&self.scene, n) - 1.0).abs() > 1e-5
+            || n.vis.has_affine() || presented_rotate_y(&self.scene, n) != 0.0 || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
+        if scaled_or_turned { return true; }
+        let x_lane = if self.tree.nodes[c].vis_flags.ride_trailing() { 2 } else { 0 };
+        let ride_y = self.scene.ride_vertical(self.tree.nodes[c].id);
+        let y_moves = if ride_y >= 1.0 {
+            store.is_lane_animating(id, prop::FRAME, 3)
+        } else if ride_y > 0.0 {
+            store.is_lane_animating(id, prop::FRAME, 1) || store.is_lane_animating(id, prop::FRAME, 3)
+        } else {
+            store.is_lane_animating(id, prop::FRAME, 1)
+        };
+        store.is_lane_animating(id, prop::FRAME, x_lane) || y_moves
+    }
+
+    /// Element `i` is carried by moving layout.
+    pub(super) fn layout_carries(&self, i: usize) -> bool {
+        let store = self.scene.store();
+        let mut at = Some(i);
+        let mut child = None;
+        while let Some(k) = at {
+            let id = self.tree.nodes[k].id;
+            let moves = self.frame_carries(k, child)
+                || store.is_animating(id, prop::OFFSET)
+                || store.is_animating(id, prop::TRAVEL);
+            if (moves && !self.flies_to_pointer(k))
+                || (!self.motion.stacks.is_empty() && self.motion.stacks.get(&id).is_some_and(|s| s.moving))
+                || (!self.motion.grows.is_empty() && self.motion.grows.get(&id).is_some_and(|g| g.moving()))
+                || (!self.scroll.scrolls.is_empty()
+                    && self.scroll.scrolls.get(&id).is_some_and(|s| {
+                        scroll_carries(s, self.clock) || self.scroll.wheel_phased_carries(id, self.clock)
+                    }))
+            {
+                return true;
+            }
+            child = Some(k);
+            at = self.tree.nodes[k].parent();
+        }
+        false
+    }
+
+    /// Any layout moving at all: the running stacks, growths, glides, flights and spring tracks.
+    pub(in crate::runtime::input) fn layout_moving(&self) -> bool {
+        let layout = [prop::FRAME.id, prop::OFFSET.id, prop::TRAVEL.id];
+        !self.motion.flying.is_empty()
+            || self.motion.stacks.values().any(|s| s.moving)
+            || self.motion.grows.values().any(|g| g.moving())
+            || self.scroll.scrolls.values().any(|s| scroll_carries(s, self.clock))
+            || self.scroll.wheel_phased_carrying(self.clock)
+            || (self.scene.store().active_len() > 0 && self.scene.store().active().any(|(_, p)| layout.contains(&p)))
     }
 }

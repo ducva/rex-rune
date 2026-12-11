@@ -7,8 +7,13 @@ use std::ops::Range;
 use std::rc::Rc;
 
 #[cfg(test)]
-use super::places::Places;
-use super::{VIRTUAL_REBASE_THRESHOLD, VirtualList, extent_index::ExtentBuilder};
+use super::RowKey;
+#[cfg(test)]
+use super::places::{Places, assert_row_count_fits_u32};
+use super::{
+    OptExtent, SCENE_ORIGIN_SPAN, VIRTUAL_REBASE_THRESHOLD, VirtualList,
+    extent_index::ExtentBuilder,
+};
 #[cfg(test)]
 use crate::runtime::HashSet;
 
@@ -270,7 +275,7 @@ impl VirtualList {
                 let rel = top + row_start - scroll_offset;
                 if rel < f64::from(self.viewport) {
                     return Some(ScrollAnchor::from_viewport_offset(
-                        self.keys[i].clone(),
+                        self.keys[i].as_str(),
                         rel,
                     ));
                 }
@@ -286,7 +291,7 @@ impl VirtualList {
             .measured
             .get(row)
             .copied()
-            .flatten()
+            .and_then(OptExtent::to_option)
             .or_else(|| self.known_height(row))
             .or_else(|| self.row_estimate(row))
         {
@@ -303,12 +308,15 @@ impl VirtualList {
         let mut builder = ExtentBuilder::new();
         for r in 0..rows {
             let explicit = self.measured[r]
+                .to_option()
                 .or_else(|| self.known_height(r))
                 .or_else(|| self.row_estimate(r))
                 .map(f64::from);
             builder.push(explicit);
         }
+        let prev_ext_gen = self.extents.extents_gen();
         self.extents = builder.finish(f64::from(self.estimate), f64::from(self.gap));
+        self.extents.advance_extents_gen_from(prev_ext_gen);
         self.heights_cache.clear_reconcile();
         debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());
     }
@@ -357,6 +365,32 @@ impl VirtualList {
     #[inline]
     pub(crate) fn taffy_before(&self) -> f32 {
         (self.before_f64 - self.layout_origin) as f32
+    }
+
+    /// Where a growth-row list's scene `y` coordinates are counted from, in list content points:
+    /// the leading extent rounded down to a multiple of [`SCENE_ORIGIN_SPAN`]. Paint restores this
+    /// offset via `virtual_growth_origin`. Because it steps only once per span of scroll, shifting
+    /// the mounted window leaves every surviving row's scene rect and paint-keep record intact.
+    #[inline]
+    pub(crate) fn scene_origin(&self) -> f64 {
+        if self.before_f64 > 0.0 && self.before_f64.is_finite() {
+            (self.before_f64 / SCENE_ORIGIN_SPAN).floor() * SCENE_ORIGIN_SPAN
+        } else {
+            0.0
+        }
+    }
+
+    /// Offset subtracted from a growth row's Taffy layout `y` to obtain its scene `y`: the Taffy
+    /// leading spacer less how far the mounted window starts past [`Self::scene_origin`].
+    #[inline]
+    pub(crate) fn scene_before(&self) -> f64 {
+        f64::from(self.taffy_before()) - (self.before_f64 - self.scene_origin())
+    }
+
+    /// Converts a growth row's Taffy layout `y` into its scene `y` (see [`Self::scene_before`]).
+    #[inline]
+    pub(crate) fn scene_y(&self, local_y: f32) -> f32 {
+        (f64::from(local_y) - self.scene_before()) as f32
     }
 
     /// Trailing spacer handed to Taffy (`0.0` when rebased, else `self.after`).
@@ -457,40 +491,40 @@ impl VirtualList {
         self.born
             .splice(range.clone(), std::iter::repeat_n(commit, added));
         self.measured
-            .splice(range.clone(), std::iter::repeat_n(None, added));
+            .splice(range.clone(), std::iter::repeat_n(OptExtent::NONE, added));
         if !self.known.is_empty() {
             self.known
-                .splice(range.clone(), std::iter::repeat_n(None, added));
-            if !self.known.iter().any(Option::is_some) {
+                .splice(range.clone(), std::iter::repeat_n(OptExtent::NONE, added));
+            if !self.known.iter().any(|k| k.is_some()) {
                 self.known.clear();
             }
         }
         let has_new_est = new_extents.is_some_and(|exts| exts.iter().any(Option::is_some));
         if !self.estimates.is_empty() || has_new_est {
             if self.estimates.is_empty() {
-                self.estimates.resize(prev_len, None);
+                self.estimates.resize(prev_len, OptExtent::NONE);
             }
             match new_extents {
                 Some(exts) => {
                     self.estimates.splice(
                         range.clone(),
                         exts.iter().map(|o| {
-                            o.map(|v| {
+                            OptExtent::from_option(o.map(|v| {
                                 if !v.is_finite() || v <= 0.0 {
                                     0.0
                                 } else {
                                     v as f32
                                 }
-                            })
+                            }))
                         }),
                     );
                 }
                 None => {
                     self.estimates
-                        .splice(range.clone(), std::iter::repeat_n(None, added));
+                        .splice(range.clone(), std::iter::repeat_n(OptExtent::NONE, added));
                 }
             }
-            if !self.estimates.iter().any(Option::is_some) {
+            if !self.estimates.iter().any(|e| e.is_some()) {
                 self.estimates = Vec::new();
             }
         }
@@ -501,7 +535,9 @@ impl VirtualList {
                 self.row_no_anchor = Vec::new();
             }
         }
+        let new_keys: Vec<RowKey> = new_keys.into_iter().map(RowKey::from).collect();
         if is_pure_append {
+            assert_row_count_fits_u32(self.keys.len().saturating_add(added));
             self.places.reserve(added);
             self.keys.reserve(added);
             for key in new_keys {
@@ -544,6 +580,8 @@ impl VirtualList {
                 Some(remap_boundary(h, range.start, range.end, added))
             }
         });
+        self.keys_gen = self.keys_gen.wrapping_add(1);
+        self.layout_gen = self.layout_gen.wrapping_add(1);
         self.keys_fresh = true;
         self.held = held;
         self.heights_cache.clear_stamp();

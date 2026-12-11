@@ -61,7 +61,7 @@ fn reveal_fading(rt: &Runtime<RevealDoc>, key: &str) -> bool {
 
 #[test]
 fn size_invariants_hold_for_reveal_unit_and_caret() {
-    assert_eq!(std::mem::size_of::<El>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<TextSpec>(), 112);
     assert!(std::mem::size_of::<TextCold>() <= 96);
@@ -211,7 +211,7 @@ fn combining_marks_and_zwj_emoji_never_split_mid_grapheme() {
         "appended combining mark continues its base grapheme instead of restarting"
     );
 
-    split.update(|s, _| s.content.push_str("👩"));
+    split.update(|s, _| s.content.push('👩'));
     split.frame(0.0);
     let woman_off = "e\u{0301}".len() as u32;
     assert_eq!(reveal_words(&split, "t").iter().map(|w| w.0).collect::<Vec<_>>(), [0, woman_off]);

@@ -199,6 +199,10 @@ pub struct StrokeRef<'a> {
     pub key_base: Option<char>,
     pub physical_key: Option<PhysicalKeyCode>,
     pub key_modifier_state: KeyModifierState,
+    /// Optional [`KeyPlatform`] carried from [`Tx::key_platform`](crate::Tx::key_platform) via
+    /// [`Self::from_tx`]; used by [`Keymap::match_strokes`] when the keymap has no explicit
+    /// [`Keymap::platform`] override.
+    pub key_platform: Option<KeyPlatform>,
 }
 
 impl<'a> StrokeRef<'a> {
@@ -211,11 +215,12 @@ impl<'a> StrokeRef<'a> {
             key_base: None,
             physical_key: None,
             key_modifier_state: KeyModifierState::default(),
+            key_platform: None,
         }
     }
 
-    /// Creates a [`StrokeRef`] from `ev` and the active layout/modifier metadata on
-    /// [`Tx`](crate::Tx).
+    /// Creates a [`StrokeRef`] from `ev` and the active layout, modifier, and key-platform
+    /// metadata on [`Tx`](crate::Tx).
     #[inline]
     pub fn from_tx(ev: &'a KeyEvent, tx: &crate::Tx) -> Self {
         Self {
@@ -223,6 +228,7 @@ impl<'a> StrokeRef<'a> {
             key_base: tx.key_base(),
             physical_key: tx.physical_key(),
             key_modifier_state: tx.key_modifier_state(),
+            key_platform: Some(tx.key_platform()),
         }
     }
 
@@ -400,7 +406,12 @@ impl Keymap {
         if parsed.is_empty() {
             return Ok(self);
         }
-        let action = action.into();
+        self.push_alternatives_when(parsed, predicate, action.into());
+        Ok(self)
+    }
+
+    /// Non-generic body of [`Self::try_bind_alternatives_when`] for non-empty `parsed`.
+    fn push_alternatives_when(&mut self, parsed: KeyBindings, predicate: KeyPredicate, action: String) {
         for (rank, seq) in parsed.into_iter().enumerate() {
             self.bindings.push(
                 KeyBinding::new(seq, action.clone())
@@ -408,7 +419,6 @@ impl Keymap {
                     .with_alt_rank(rank),
             );
         }
-        Ok(self)
     }
 
     /// Appends an unconditional unbind entry suppressing lower-precedence bindings for `sequence`.
@@ -442,7 +452,11 @@ impl Keymap {
         if bindings.is_empty() {
             return self;
         }
-        let action = action.into();
+        self.push_alternatives_owned(bindings, action.into())
+    }
+
+    /// Non-generic body of [`Self::push_alternatives`] for non-empty `bindings`.
+    fn push_alternatives_owned(&mut self, bindings: KeyBindings, action: String) -> &mut Self {
         for (rank, seq) in bindings.into_iter().enumerate() {
             self.bindings
                 .push(KeyBinding::new(seq, action.clone()).with_alt_rank(rank));
@@ -603,8 +617,18 @@ impl Keymap {
         resolved: &KeyContext,
         root_to_leaf: &[&KeyContext],
     ) -> Option<String> {
+        self.shortcut_label_in_on(action, resolved, root_to_leaf, KeyPlatform::current())
+    }
+
+    pub(crate) fn shortcut_label_in_on(
+        &self,
+        action: &str,
+        resolved: &KeyContext,
+        root_to_leaf: &[&KeyContext],
+        fallback_platform: KeyPlatform,
+    ) -> Option<String> {
         type LabelPrecedence = (i32, Option<usize>, bool, usize, usize, Reverse<u32>);
-        let platform = self.effective_platform();
+        let platform = self.platform.unwrap_or(fallback_platform);
         let mut active: Vec<(Precedence, &KeyBinding)> = self
             .bindings
             .iter()
@@ -614,7 +638,7 @@ impl Keymap {
             })
             .map(|(idx, b)| (precedence_of(b, idx, root_to_leaf), b))
             .collect();
-        active.sort_by(|a, b| b.0.cmp(&a.0));
+        active.sort_unstable_by_key(|b| Reverse(b.0));
         let mut best: Option<(LabelPrecedence, &KeySequence)> = None;
         for (prec, binding) in &active {
             if binding.action.as_deref() != Some(action) {
@@ -660,6 +684,7 @@ impl Keymap {
     /// Pass `|chord| text_focused && types_character(chord)` so bare typing keys are never eaten
     /// while a text field holds keyboard focus, while continuation strokes inside an already
     /// pending chord (`strokes.len() > 1`, such as `c` in `ctrl+k c`) still match normally.
+    #[inline]
     pub fn match_strokes_filtered(
         &self,
         strokes: &[StrokeRef<'_>],
@@ -667,11 +692,24 @@ impl Keymap {
         root_to_leaf: &[&KeyContext],
         suppress_first: impl Fn(Chord) -> bool,
     ) -> StrokeMatch {
+        self.match_strokes_filtered_inner(strokes, resolved, root_to_leaf, &suppress_first)
+    }
+
+    fn match_strokes_filtered_inner(
+        &self,
+        strokes: &[StrokeRef<'_>],
+        resolved: &KeyContext,
+        root_to_leaf: &[&KeyContext],
+        suppress_first: &dyn Fn(Chord) -> bool,
+    ) -> StrokeMatch {
         let n = strokes.len();
         if n == 0 || self.bindings.is_empty() {
             return StrokeMatch::default();
         }
-        let platform = self.effective_platform();
+        let platform = self
+            .platform
+            .or_else(|| strokes.iter().rev().find_map(|s| s.key_platform))
+            .unwrap_or_else(KeyPlatform::current);
         let mut exact: Vec<(Precedence, Option<String>, Chord)> = Vec::new();
         let mut longer: Vec<(Precedence, &KeyBinding)> = Vec::new();
         for (idx, binding) in self.bindings.iter().enumerate() {
@@ -699,8 +737,8 @@ impl Keymap {
                 longer.push((prec, binding));
             }
         }
-        exact.sort_by(|a, b| b.0.cmp(&a.0));
-        longer.sort_by(|a, b| b.0.cmp(&a.0));
+        exact.sort_unstable_by_key(|b| Reverse(b.0));
+        longer.sort_unstable_by_key(|b| Reverse(b.0));
 
         // A longer sequence stays active only if no higher-precedence explicit unbind suppresses it.
         let mut prefix_chord: Option<Chord> = None;

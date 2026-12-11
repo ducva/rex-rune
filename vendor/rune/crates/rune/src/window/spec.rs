@@ -25,7 +25,9 @@ pub(crate) use display::{OpenAs, PlaceRequest};
 pub(crate) use display::macos_visible_frame_to_work_area;
 #[cfg(test)]
 pub(crate) use display::native_bounds_for;
-pub(crate) use erased::{flatten, has_opened, take_opened, validate};
+#[cfg(any(test, not(target_arch = "wasm32")))]
+pub(crate) use erased::flatten;
+pub(crate) use erased::{has_opened, take_opened, validate};
 #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(unused_imports))]
 pub(crate) use erased::flatten_with_overlays;
 pub(crate) use limits::WindowSizeLimits;
@@ -540,7 +542,8 @@ impl<S: 'static> WindowSpec<S> {
         /// ```
         unfocused_fps(fps: f32);
         /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables;
-        /// clamped to `1..=2`; default `1` at `<= 65 Hz`, `2` above/unknown), like [`App::frame_latency`]. Ignored on Windows,
+        /// clamped to `1..=2`; steady default `2` across all refresh rates, with explicit
+        /// `.frame_latency(1)` opt-in for auxiliary windows), like [`App::frame_latency`]. Ignored on Windows,
         /// Linux, and the web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at

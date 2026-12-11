@@ -60,7 +60,8 @@ pub(crate) fn has_override_env(lookup: impl Fn(&str) -> Option<OsString>) -> boo
 /// Checks [`has_override_env`] against the current process environment.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn has_override_env_process() -> bool {
-    has_override_env(rune_core::env::var_os)
+    static OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| has_override_env(rune_core::env::var_os))
 }
 
 /// Maps a Linux DRM kernel driver name (the file name of
@@ -398,13 +399,15 @@ pub(crate) fn scan_candidate_libraries(
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else { continue };
             if manifest_matches_prefixes(name_str, prefixes) {
-                matching_files.push((name_str.to_owned(), entry.path()));
+                // The path ends in this (UTF-8) name: sort by it below instead of cloning it.
+                matching_files.push(entry.path());
             }
         }
-        // Deterministic ordering within each directory across filesystems.
-        matching_files.sort_by(|a, b| a.0.cmp(&b.0));
+        // Deterministic ordering within each directory across filesystems. Names in one directory
+        // are unique, so the unstable sort is exact; a UTF-8 `OsStr` orders as its `str` bytes.
+        matching_files.sort_unstable_by(|a, b| a.file_name().cmp(&b.file_name()));
 
-        for (_, manifest_path) in matching_files {
+        for manifest_path in matching_files {
             if stats.manifests_read >= MAX_MANIFEST_FILES {
                 return None;
             }
@@ -666,8 +669,10 @@ fn x11_display_device() -> Option<crate::gpu::pick::CompositorDevice> {
 
 #[cfg(target_os = "linux")]
 fn display_server_device() -> Option<crate::gpu::pick::CompositorDevice> {
+    static SESSION: std::sync::OnceLock<DisplaySession> = std::sync::OnceLock::new();
+    let session = *SESSION.get_or_init(|| select_display_session(rune_core::env::var_os));
     resolve_display_device(
-        select_display_session(rune_core::env::var_os),
+        session,
         crate::gpu::pick::compositor_device,
         x11_display_device,
     )
@@ -725,11 +730,11 @@ pub(crate) fn create_linux_instance(
                 if !direct_vulkan::has_vulkan_hal(&compliant) {
                     return compliant;
                 }
-                if !pollster::block_on(compliant.enumerate_adapters(backends)).is_empty() {
+                if !pollster::block_on(compliant.enumerate_adapters(wgpu::Backends::VULKAN)).is_empty() {
                     return compliant;
                 }
                 let noncompliant = wgpu::Instance::new(make_descriptor(true));
-                if !pollster::block_on(noncompliant.enumerate_adapters(backends)).is_empty() {
+                if !pollster::block_on(noncompliant.enumerate_adapters(wgpu::Backends::VULKAN)).is_empty() {
                     return noncompliant;
                 }
                 compliant
@@ -740,7 +745,7 @@ pub(crate) fn create_linux_instance(
             if !direct_vulkan::is_direct_driver_instance(instance) {
                 return false;
             }
-            let infos: Vec<_> = pollster::block_on(instance.enumerate_adapters(backends))
+            let infos: Vec<_> = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
                 .into_iter()
                 .map(|a| a.get_info())
                 .collect();

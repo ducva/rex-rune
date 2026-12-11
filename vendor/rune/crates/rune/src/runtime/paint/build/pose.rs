@@ -21,7 +21,7 @@ pub(super) fn step_static_scale(
 }
 
 #[inline(always)]
-pub(super) fn update_sticky_frame(sticky_frame: &mut [[f32; 8]], i: usize, n: &Node, raw_edges: [f32; 4]) {
+pub(super) fn update_sticky_frame(sticky_frame: &mut [[f32; 8]], i: usize, n: &Node, inset: [f32; 4], raw_edges: [f32; 4]) {
     let up = n.parent().map_or(sticky::UNBOUNDED, |pr| sticky_frame[pr]);
     // Content scrolls without end on a viewport's scrolling axes; non-scrolling axes
     // bound sticky children to this node's content box.
@@ -30,12 +30,12 @@ pub(super) fn update_sticky_frame(sticky_frame: &mut [[f32; 8]], i: usize, n: &N
     let v = if sc_y {
         [raw_edges[1], raw_edges[3], f32::NEG_INFINITY, f32::INFINITY]
     } else {
-        [up[0], up[1], raw_edges[1] + n.inset[1], raw_edges[3] - n.inset[3]]
+        [up[0], up[1], raw_edges[1] + inset[1], raw_edges[3] - inset[3]]
     };
     let x = if sc_x {
         [raw_edges[0], raw_edges[2], f32::NEG_INFINITY, f32::INFINITY]
     } else {
-        [up[4], up[5], raw_edges[0] + n.inset[0], raw_edges[2] - n.inset[2]]
+        [up[4], up[5], raw_edges[0] + inset[0], raw_edges[2] - inset[2]]
     };
     sticky_frame[i] = [v[0], v[1], v[2], v[3], x[0], x[1], x[2], x[3]];
 }
@@ -236,7 +236,8 @@ pub(in crate::runtime) fn flight_rest_delta(
 }
 
 /// Screen-space edges of a lifted matched flight, blending straight from its take-off rect at
-/// `travel = 0` to its resting rect under `dest` at `travel = 1`.
+/// `travel = 0` to its resting rect under `dest` at `travel = 1`. When `rests` is `Some`,
+/// records the flight's resting landing edges in screen points.
 #[inline(always)]
 pub(super) fn flight_frame(
     scene: &Scene,
@@ -245,6 +246,7 @@ pub(super) fn flight_frame(
     own_sc: f32,
     row_h: f32,
     dest: FlightDest,
+    rests: Option<&mut Vec<(NodeId, [f32; 4])>>,
 ) -> [f32; 4] {
     let mut cur = p.rect.edges();
     if row_h >= 0.0 {
@@ -253,6 +255,16 @@ pub(super) fn flight_frame(
     cur[1] += dest.root_dy;
     cur[3] += dest.root_dy;
     let delta = flight_rest_delta(scene, n, p.rect, own_sc, row_h, dest.held, dest.dxy, dest.anc_off, dest.root_dy);
+    if let Some(rests) = rests
+        && let Some(end) = scene.path_end(n.id)
+    {
+        let own_off = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let mut e = end.translated(own_off).edges();
+        if row_h >= 0.0 {
+            e[3] = e[1] + row_h;
+        }
+        rests.push((n.id, [e[0] + delta[0], e[1] + dest.root_dy + delta[1], e[2] + delta[2], e[3] + dest.root_dy + delta[3]]));
+    }
     if delta == [0.0; 4] {
         return cur;
     }
@@ -299,27 +311,7 @@ pub(super) fn flight_cover(
 }
 
 impl RuntimeCore {
-    #[inline(always)]
-    fn exempt_sticky_fade(
-        &self,
-        i: usize,
-        viewport: Option<usize>,
-        slot: usize,
-        pinh: &Inh,
-        pcold_buf: &mut Option<InhCold>,
-    ) {
-        let Some(viewport) = viewport.filter(|&v| self.tree.nodes[v].scroll_edges.fade > 0.0) else { return };
-        let Some(parent) = self.tree.nodes[i].parent() else { return };
-        let (w0, o0) = self.sticky_fade(parent, viewport, slot, false);
-        let (w1, o1) = self.sticky_fade(parent, viewport, slot, true);
-        let pcold = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));
-        pcold.fade[slot] = w0;
-        pcold.fade_origin[slot] = o0;
-        pcold.paint_fade[slot] = w1;
-        pcold.paint_fade_origin[slot] = o1;
-    }
-
-    #[inline(always)]
+    #[inline]
     pub(super) fn apply_sticky_inh(
         &mut self,
         i: usize,
@@ -327,61 +319,18 @@ impl RuntimeCore {
         p: &rune_motion::Presented,
         pinh: &mut Inh,
         pcold_buf: &mut Option<InhCold>,
+        layers: &[(usize, usize, usize)],
     ) -> f32 {
-        // `El::stuck_fade`: how much of a stuck header's title shows.
-        let mut kids_fade = 1.0f32;
         let sticky_y = self.sticky_y_of(i);
         let sticky_x = self.sticky_x_of(i);
         if sticky_y.is_none() && sticky_x.is_none() {
-            return kids_fade;
+            return 1.0;
         }
-        let own_off = self.scene.get(self.tree.nodes[i].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-        let (top, left) = (p.rect.y - own_off.y + pinh.dy, p.rect.x - own_off.x + pinh.dx);
-        let h = if self.paint.row_h[i] >= 0.0 { self.paint.row_h[i] } else { p.rect.h };
-        let rect = [top, top + h, left, left + p.rect.w];
-        let mut stuck_xy = [0.0f32; 2];
-
-        if let Some(&(_, band_top)) = self.scroll.sticky_bands.iter().find(|b| Some(b.0) == node_parent) {
-            pinh.paint_clip[1] = band_top;
-        }
-        if let Some((edge, inset, tail)) = sticky_y {
-            let (frame, viewport) = self.sticky_frame_of(i, edge);
-            let dy = sticky::shift(edge, if tail { inset - h } else { inset }, rect, frame);
-            stuck_xy[1] = dy;
-            if edge == crate::el::StickyEdge::Top {
-                kids_fade = self.stuck_fade(i, top + dy, pinh.dy);
-            }
-            pinh.dy += dy;
-            pinh.scroll_rigid(1, dy);
-            // A header stuck vertically cancels the viewport scroll offset and pins to the
-            // viewport edge; drop any inherited content-reflow phase so it stays flush with it.
-            let clear_snap = dy != 0.0 && {
-                let c = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(pinh));
-                c.in_scroll || c.snap_phase != 0.0 || c.snap_phase_err != 0.0 || c.snap_phase_exact != 0.0
-            };
-            if clear_snap {
-                let pc = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));
-                pc.clear_scroll_snap();
-            }
-            let slot = if edge == crate::el::StickyEdge::Top { 1 } else { 3 };
-            self.exempt_sticky_fade(i, viewport, slot, pinh, pcold_buf);
-        }
-        if let Some((edge, inset)) = sticky_x {
-            let (frame, viewport) = self.sticky_frame_of(i, edge);
-            let dx = sticky::shift(edge, inset, rect, frame);
-            stuck_xy[0] = dx;
-            pinh.dx += dx;
-            pinh.scroll_rigid(0, dx);
-            let slot = if edge == crate::el::StickyEdge::Left { 0 } else { 2 };
-            self.exempt_sticky_fade(i, viewport, slot, pinh, pcold_buf);
-        }
-        self.scroll.stuck[i] = stuck_xy;
-        kids_fade
+        self.apply_sticky_inh_active(i, node_parent, p, sticky_y, sticky_x, pinh, pcold_buf, layers)
     }
 }
 
 impl crate::runtime::tracks::MotionState {
-    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn settle_lifted(
         &self,
@@ -436,7 +385,6 @@ impl crate::runtime::tracks::MotionState {
         pcold.snap_parent = None;
     }
 
-    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn flight_inh(
         &mut self,
@@ -451,6 +399,8 @@ impl crate::runtime::tracks::MotionState {
         target_y: f32,
         root_dy: f32,
         env_scale: f32,
+        clip_scale: f32,
+        viewport: (f32, f32),
         live: bool,
         pinh: &mut Inh,
         pcold: &mut InhCold,
@@ -551,6 +501,7 @@ impl crate::runtime::tracks::MotionState {
         let anc_off = ancestor_scene_offset(nodes, scene, node_parent);
         if lifted {
             self.settle_lifted(node_id, node_parent, paint, pinh, pcold, scale, dxy, [0.0; 2], [0.0; 2]);
+            self.flight_clips_mut().apply(node_id, travel, clip_scale, viewport, live, pinh, pcold);
         } else {
             pinh.scale = scale;
             pinh.dx = dxy[0];
@@ -569,7 +520,7 @@ impl crate::runtime::tracks::MotionState {
         Some(FlightDest { held, dxy, anc_off, travel, root_dy })
     }
 
-    #[inline(always)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn schedule_loop_wake(
         &mut self,
@@ -712,11 +663,80 @@ pub(super) fn resolve_screen_text_scale(
     own_sc: f32,
     scale_motion: ScaleMotion,
 ) -> (bool, f32, f32, ScaleMotion) {
+    resolve_screen_text_scale_at(n, screen_units, is_flight, pinh_scale, own_sc, scale_motion, 1.0)
+}
+
+/// Variant of [`resolve_screen_text_scale`] for scaled paint passes whose inherited scale includes
+/// a target DPI factor `target_ratio = target_scale / env.scale`. Cancels only user zoom
+/// (`pinh_scale / target_ratio`) so screen-unit text stays at `target_ratio` (1x points at
+/// `target_scale`).
+#[inline]
+pub(super) fn resolve_screen_text_scale_at(
+    n: &Node,
+    screen_units: crate::el::ScreenScale,
+    is_flight: bool,
+    pinh_scale: f32,
+    own_sc: f32,
+    scale_motion: ScaleMotion,
+    target_ratio: f32,
+) -> (bool, f32, f32, ScaleMotion) {
     let sc = pinh_scale * own_sc;
-    if screen_units.screen_text && n.text().is_some() && !is_flight && sc > 1e-6 && pinh_scale > 1e-6 {
-        (true, 1.0 / pinh_scale, 1.0, ScaleMotion::Still)
+    let eps = 1e-6 * target_ratio;
+    if screen_units.screen_text && n.text().is_some() && !is_flight && target_ratio > 0.0 && sc > eps && pinh_scale > eps {
+        (true, target_ratio / pinh_scale, target_ratio, ScaleMotion::Still)
     } else {
         (false, own_sc, sc, scale_motion)
+    }
+}
+
+/// Whether a looping node's resting box is visible under its clip and viewport (`loop_vis`).
+/// A slide may sweep wholly outside its clip, so visibility is judged at its resting place; a
+/// counter-sliding child's resting rect already cancels its parent's slide, so we remove only
+/// the net (self + parent) offset and test against the parent window's outer clip.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn loop_visible(
+    nodes: &[Node],
+    scene: &Scene,
+    i: usize,
+    counter_parent: Option<usize>,
+    r: [f32; 4],
+    clip: [f32; 4],
+    pinh_clip: [f32; 4],
+    vp: [f32; 4],
+    filter_margin: f32,
+    s: f32,
+    node_turn: Option<Turn>,
+    direct_shape_turn: bool,
+) -> bool {
+    let n = &nodes[i];
+    let home = match n.looping.as_ref().map(|l| l.kind) {
+        Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
+            let mut o = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            if let Some(p) = counter_parent {
+                let po = scene.get(nodes[p].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+                o.x += po.x;
+                o.y += po.y;
+            }
+            [r[0] - o.x * s, r[1] - o.y * s, r[2] - o.x * s, r[3] - o.y * s]
+        }
+        _ => r,
+    };
+    match node_turn {
+        None => clip[2] > clip[0] && clip[3] > clip[1]
+            && home[2] > clip[0].max(vp[0] - filter_margin) && home[0] < clip[2].min(vp[2] + filter_margin)
+            && home[3] > clip[1].max(vp[1] - filter_margin) && home[1] < clip[3].min(vp[3] + filter_margin),
+        Some(t) if !t.is_singular() => {
+            let lc = if direct_shape_turn { NO_CLIP } else { intersect(pinh_clip, clip) };
+            let sh = t.bbox(home);
+            let oc = t.outer_clip;
+            lc[2] > lc[0] && lc[3] > lc[1] && oc[2] > oc[0] && oc[3] > oc[1]
+                && home[2] > lc[0] - filter_margin && home[0] < lc[2] + filter_margin
+                && home[3] > lc[1] - filter_margin && home[1] < lc[3] + filter_margin
+                && sh[2] > oc[0].max(vp[0] - filter_margin) && sh[0] < oc[2].min(vp[2] + filter_margin)
+                && sh[3] > oc[1].max(vp[1] - filter_margin) && sh[1] < oc[3].min(vp[3] + filter_margin)
+        }
+        Some(_) => false,
     }
 }
 

@@ -17,18 +17,19 @@
 //! the change is most of the window anyway.
 
 use crate::pixels::DirtyAtlasRect;
-use crate::render::Instance;
+use crate::render::{Instance, Kind};
 
 mod diff;
 mod images;
 mod occlude;
+mod trim;
 
 use diff::{
-    Scratch, add, area_u64, bounds, bounds_from_quad, changed_with_occlude, clip_bounds,
-    cluster_many, intersect_rect, join,
+    Scratch, add, area_u64, bounds, bounds_from_quad, changed_with_occlude, checked_bounds,
+    clip_bounds, cluster_many, intersect_rect, join,
 };
 #[cfg(test)]
-use diff::{changed, changed_general, middle_union};
+use diff::{changed, changed_general, changed_with_prefix, middle_union};
 
 /// Above this share of the window, a frame draws all of it.
 const MOST: f32 = 0.6;
@@ -72,6 +73,13 @@ struct Shape {
     clear: [f32; 4],
     swap: u64,
     atlas_resets: u64,
+    fade_stops: [u32; 2],
+}
+
+#[inline]
+fn fade_stops_bits(stops: [f32; 2]) -> [u32; 2] {
+    let bits = |v: f32| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+    [bits(stops[0]), bits(stops[1])]
 }
 
 /// The last frames' changes.
@@ -122,9 +130,9 @@ pub(crate) struct ImagePlan {
 impl Damage {
     /// Whether a loop-only frame (`Renderer::arm_loop` / `Renderer::arm_cycle`) may patch only
     /// `patched` instead of going through `plan`: the swap chain, size and clear colour still
-    /// match, the glyph atlas has had no eviction, new rasterization or pending GPU fill since
-    /// the last frame, and if CPU glyph rows are dirty (an animated icon's in-place slot write),
-    /// at least one patched instance's bytes differ from the last frame's.
+    /// match, and the glyph atlas has had no eviction, new rasterization, pending GPU fill or
+    /// dirty CPU rows since the last frame (dirty rows fall through to `plan`, where
+    /// coverage-aware damage handles in-place atlas overwrites safely).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn can_patch_loop(
         &self,
@@ -135,20 +143,22 @@ impl Damage {
         clear: [f32; 4],
         swap: u64,
         atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
     ) -> Result<(), &'static str> {
-        self.can_patch_loop_with(prev, instances, patched, size, clear, swap, atlas, whole_frames())
+        self.can_patch_loop_with(prev, instances, patched, size, clear, swap, atlas, fade_stops, whole_frames())
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn can_patch_loop_with(
         &self,
         prev: Option<&[Instance]>,
-        instances: &[Instance],
-        patched: &[u32],
+        _instances: &[Instance],
+        _patched: &[u32],
         size: (u32, u32),
         clear: [f32; 4],
         swap: u64,
         atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
         whole_frames: bool,
     ) -> Result<(), &'static str> {
         if whole_frames {
@@ -157,23 +167,28 @@ impl Damage {
         if !self.current(size, clear, swap) {
             return Err("a new swap chain");
         }
-        let Some(last) = prev else { return Err("no previous frame"); };
+        if !self.shape.is_some_and(|s| s.fade_stops == fade_stops_bits(fade_stops)) {
+            return Err("fade stops");
+        }
+        if prev.is_none() {
+            return Err("no previous frame");
+        }
         if !self.shape.is_some_and(|s| s.atlas_resets == atlas.resets)
             || self.atlas_rasterized != atlas.rasterized
             || atlas.pending_fills
+            || atlas.dirty_rows
         {
-            return Err("glyph atlas");
-        }
-        if atlas.dirty_rows && !any_patched_differs(last, instances, patched) {
             return Err("glyph atlas");
         }
         Ok(())
     }
 
     /// The frame about to draw `instances` into a `size` target cleared to `clear`, on swap chain
-    /// `swap`, with glyph atlas state `atlas`; `in_place` when nothing but its instances draws there.
-    /// `prev` is the previously uploaded UI frame (`Renderer::last_instances`).
+    /// `swap`, with glyph atlas state `atlas` and global scroll-fade curve `fade_stops`;
+    /// `in_place` when nothing but its instances draws there. `prev` is the previously uploaded
+    /// UI frame (`Renderer::last_instances`).
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn plan(
         &mut self,
         prev: Option<&[Instance]>,
@@ -182,14 +197,35 @@ impl Damage {
         clear: [f32; 4],
         swap: u64,
         atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
         in_place: bool,
     ) -> Plan {
-        self.plan_with(prev, instances, size, clear, swap, atlas, in_place, whole_frames())
+        self.plan_with(prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames())
+    }
+
+    /// Like [`Self::plan`], skipping prefix comparisons across a renderer-certified `[0..skip_prefix)`.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(any(test, target_arch = "wasm32", target_vendor = "apple", target_os = "android", desktop_embed)), allow(dead_code))]
+    pub(crate) fn plan_with_prefix(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+        in_place: bool,
+        skip_prefix: usize,
+    ) -> Plan {
+        self.plan_with_images_and_whole_prefix(
+            prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames(), &[], skip_prefix,
+        ).plan
     }
 
     /// Like [`Self::plan`], also incorporating in-place `DirtyAtlasRect` updates so same-slot
     /// `Pixels` updates damage only the affected `KIND_IMAGE` rects (or sub-rects) instead of
-    /// redrawing the whole window.
+    /// redrawing the whole window, and skipping a renderer-certified `[0..skip_prefix)`.
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn plan_with_images(
@@ -200,13 +236,18 @@ impl Damage {
         clear: [f32; 4],
         swap: u64,
         atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
         in_place: bool,
         dirty_images: &[DirtyAtlasRect],
+        skip_prefix: usize,
     ) -> ImagePlan {
-        self.plan_with_images_and_whole(prev, instances, size, clear, swap, atlas, in_place, whole_frames(), dirty_images)
+        self.plan_with_images_and_whole_prefix(
+            prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames(), dirty_images, skip_prefix,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn plan_with(
         &mut self,
         prev: Option<&[Instance]>,
@@ -215,13 +256,15 @@ impl Damage {
         clear: [f32; 4],
         swap: u64,
         atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
         in_place: bool,
         whole_frames: bool,
     ) -> Plan {
-        self.plan_with_images_and_whole(prev, instances, size, clear, swap, atlas, in_place, whole_frames, &[]).plan
+        self.plan_with_images_and_whole(prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames, &[]).plan
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn plan_with_images_and_whole(
         &mut self,
         prev: Option<&[Instance]>,
@@ -230,15 +273,37 @@ impl Damage {
         clear: [f32; 4],
         swap: u64,
         atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
         in_place: bool,
         whole_frames: bool,
         dirty_images: &[DirtyAtlasRect],
+    ) -> ImagePlan {
+        self.plan_with_images_and_whole_prefix(
+            prev, instances, size, clear, swap, atlas, fade_stops, in_place, whole_frames, dirty_images, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_with_images_and_whole_prefix(
+        &mut self,
+        prev: Option<&[Instance]>,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        fade_stops: [f32; 2],
+        in_place: bool,
+        whole_frames: bool,
+        dirty_images: &[DirtyAtlasRect],
+        skip_prefix: usize,
     ) -> ImagePlan {
         if size.0 == 0 || size.1 == 0 {
             self.shape = None;
             return ImagePlan { plan: Plan::All("empty"), first_dirty_image: None };
         }
-        let shape = Shape { size, clear, swap, atlas_resets: atlas.resets };
+        let fade_bits = fade_stops_bits(fade_stops);
+        let shape = Shape { size, clear, swap, atlas_resets: atlas.resets, fade_stops: fade_bits };
         let prev_shape = self.shape;
         let prev_rasterized = self.atlas_rasterized;
         // Pending GPU fills with no new rasterizations mean existing glyph slots were queued for
@@ -249,18 +314,20 @@ impl Damage {
             in_place && !whole_frames,
             crate::render::supports_clear(clear),
             prev_shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap),
+            prev_shape.is_some_and(|s| s.fade_stops == fade_bits),
             prev_shape.is_some_and(|s| s.atlas_resets == atlas.resets),
             !glyph_refill,
             prev,
         ) {
-            (false, _, _, _, _, _) => (Area::All, if whole_frames { "whole frames" } else { "not in place" }),
-            (_, false, _, _, _, _) => (Area::All, "translucent clear"),
-            (_, _, false, _, _, _) => (Area::All, "new size, colour or swap chain"),
-            (_, _, _, false, _, _) => (Area::All, "glyph atlas reset"),
-            (_, _, _, _, false, _) => (Area::All, "glyph atlas fill"),
-            (_, _, _, _, _, None) => (Area::All, "no previous frame"),
-            (_, _, _, _, _, Some(last)) => {
-                let (now, why, mut seen) = classify_changed(last, instances, size, atlas, prev_rasterized, &mut self.scratch);
+            (false, _, _, _, _, _, _) => (Area::All, if whole_frames { "whole frames" } else { "not in place" }),
+            (_, false, _, _, _, _, _) => (Area::All, "translucent clear"),
+            (_, _, false, _, _, _, _) => (Area::All, "new size, colour or swap chain"),
+            (_, _, _, false, _, _, _) => (Area::All, "fade stops"),
+            (_, _, _, _, false, _, _) => (Area::All, "glyph atlas reset"),
+            (_, _, _, _, _, false, _) => (Area::All, "glyph atlas fill"),
+            (_, _, _, _, _, _, None) => (Area::All, "no previous frame"),
+            (_, _, _, _, _, _, Some(last)) => {
+                let (now, why, mut seen) = classify_changed_from(last, instances, size, atlas, prev_rasterized, &mut self.scratch, skip_prefix);
                 let (now, why) = match now {
                     Area::Rects(existing) if !dirty_images.is_empty() => {
                         match images::collect_image_damage(instances, dirty_images, size, &mut self.scratch.clip_stack) {
@@ -302,14 +369,39 @@ impl Damage {
         self.shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap)
     }
 }
-fn any_patched_differs(last: &[Instance], instances: &[Instance], patched: &[u32]) -> bool {
-    last.len() == instances.len()
-        && patched.iter().any(|&i| {
-            let idx = i as usize;
-            idx < instances.len() && bytemuck::bytes_of(&last[idx]) != bytemuck::bytes_of(&instances[idx])
-        })
+
+/// True only when `instances` is plain-root (no layers, effects, blurs, or unknown kinds) and
+/// contains at least one visible `Kind::Glyph`, every visible `Kind::Glyph` having finite bounds
+/// completely covered by some dirty rectangle in `rects`. Keeps lone double-buffered animated
+/// icon UV flips partial while forcing whole damage whenever an in-place atlas row overwrite
+/// (`dirty_rows && rasterized == prev_rasterized`) could affect an unchanged glyph outside `rects`.
+fn all_glyphs_covered(instances: &[Instance], rects: &[[u32; 4]], size: (u32, u32)) -> bool {
+    if rects.is_empty() {
+        return false;
+    }
+    let mut has_visible_glyph = false;
+    for inst in instances {
+        match inst.kind() {
+            Some(Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur) | None => return false,
+            Some(Kind::Glyph) => {
+                if !inst.rect.iter().all(|v| v.is_finite()) || !inst.clip.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+                let Some(maybe_r) = checked_bounds(inst, size) else { return false; };
+                if let Some(gb) = maybe_r {
+                    has_visible_glyph = true;
+                    if !rects.iter().any(|&dr| dr[0] <= gb[0] && dr[1] <= gb[1] && dr[2] >= gb[2] && dr[3] >= gb[3]) {
+                        return false;
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    has_visible_glyph
 }
 
+#[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
 fn classify_changed(
     last: &[Instance],
     instances: &[Instance],
@@ -318,11 +410,26 @@ fn classify_changed(
     prev_rasterized: u64,
     scratch: &mut Scratch,
 ) -> (Area, &'static str, Option<[u32; 4]>) {
-    let allow_suffix_occlude = !(atlas.dirty_rows && atlas.rasterized == prev_rasterized);
-    let (now, raw_unchanged) = changed_with_occlude(last, instances, size, scratch, allow_suffix_occlude);
+    classify_changed_from(last, instances, size, atlas, prev_rasterized, scratch, 0)
+}
+
+fn classify_changed_from(
+    last: &[Instance],
+    instances: &[Instance],
+    size: (u32, u32),
+    atlas: GlyphAtlas,
+    prev_rasterized: u64,
+    scratch: &mut Scratch,
+    skip_prefix: usize,
+) -> (Area, &'static str, Option<[u32; 4]>) {
+    let inplace_atlas_overwrite = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
+    let (now, raw_unchanged) = changed_with_occlude(last, instances, size, scratch, !inplace_atlas_overwrite, skip_prefix);
     let seen = match &now { Area::Rects(r) => r.iter().copied().reduce(join), Area::All | Area::Many => None };
     let (out, why) = match now {
         Area::Rects(r) if r.is_empty() && raw_unchanged && (atlas.dirty_rows || atlas.pending_fills || atlas.rasterized != prev_rasterized) => {
+            (Area::All, "glyph atlas")
+        }
+        Area::Rects(r) if inplace_atlas_overwrite && !all_glyphs_covered(instances, &r, size) => {
             (Area::All, "glyph atlas")
         }
         Area::Rects(r) if r.iter().map(|r| area_u64(*r)).sum::<u64>() as f32 > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 => {
@@ -392,12 +499,11 @@ impl PresentDamage {
             self.reset();
             return None;
         }
-        let fade_bits = |v: f32| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
         let shape = PresentShape {
             size: input.size,
             swap: input.swap,
             atlas_resets: input.atlas.resets,
-            fade_stops: [fade_bits(input.fade_stops[0]), fade_bits(input.fade_stops[1])],
+            fade_stops: fade_stops_bits(input.fade_stops),
         };
         let prev_shape = self.shape;
         let prev_rasterized = self.atlas_rasterized;
@@ -503,3 +609,5 @@ mod fast_diff_tests;
 #[cfg(test)]
 #[path = "damage_occlude_tests.rs"]
 mod occlude_tests;
+#[cfg(test)]
+mod primitive_clusters_tests;

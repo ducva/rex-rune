@@ -20,7 +20,8 @@ pub fn dist(a: &V, b: &V) -> f32 {
 
 /// How far `p` is from the straight path `a` → `b`.
 pub fn off_path(p: &V, a: &V, b: &V) -> f32 {
-    let ab: Vec<f32> = (0..6).map(|i| b[i] - a[i]).collect();
+    // Fixed-size: `off_path` runs per frame, so no heap `Vec` for the six-component direction.
+    let ab: V = std::array::from_fn(|i| b[i] - a[i]);
     let len2: f32 = ab.iter().map(|x| x * x).sum();
     if len2 < 1e-12 { return dist(p, a); }
     let t = ((0..6).map(|i| (p[i] - a[i]) * ab[i]).sum::<f32>() / len2).clamp(0.0, 1.0);
@@ -175,8 +176,8 @@ pub(super) fn transient_dwell(
                     frame: *k0,
                     detail: format!(
                         "\"{}\" changed to \"{}\" after {:.0} ms (< 120 ms)",
-                        old.chars().take(32).collect::<String>(),
-                        new.chars().take(32).collect::<String>(),
+                        head(old, 32),
+                        head(new, 32),
                         (*k1 - *k0) as f64 / hz * 1000.0
                     ),
                 });
@@ -237,6 +238,11 @@ pub(super) fn transient_dwell(
             j = m;
         }
     }
+}
+
+/// The first `n` chars of `s`, borrowed: `s.chars().take(n)` without collecting a copy.
+pub(super) fn head(s: &str, n: usize) -> &str {
+    s.char_indices().nth(n).map_or(s, |(i, _)| &s[..i])
 }
 
 pub(crate) fn transient_flap_count(

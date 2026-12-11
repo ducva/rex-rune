@@ -59,6 +59,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
             jni_method(c"nativeSystemAppearance", c"(ZIZIZZ)V", native_system_appearance as *const () as *mut c_void),
+            jni_method(c"nativeTextScale", c"(F)V", native_text_scale as *const () as *mut c_void),
             jni_method(c"nativeStart", c"()V", native_start as *const () as *mut c_void),
             jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
@@ -171,9 +172,9 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
 
 pub(crate) fn deliver_file_pick_from_jni(env: *mut JNIEnv, id: u64, answer: PickAnswer) {
     HOST.with(|slot| {
-        if let Some(host) = slot.borrow_mut().as_mut() {
-            host.stack.deliver_file_pick(id, answer, &host.bridge);
-        }
+        let mut borrow = slot.borrow_mut();
+        let Some(host) = borrow.as_mut() else { return };
+        host.stack.deliver_file_pick(id, answer, &host.bridge);
     });
     let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
 }
@@ -184,9 +185,9 @@ pub(crate) fn deliver_user_presence_from_jni(
     result: crate::UserPresenceResult,
 ) {
     HOST.with(|slot| {
-        if let Some(host) = slot.borrow_mut().as_mut() {
-            host.stack.deliver_user_presence(id, result);
-        }
+        let mut borrow = slot.borrow_mut();
+        let Some(host) = borrow.as_mut() else { return };
+        host.stack.deliver_user_presence(id, result);
     });
     dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
 }
@@ -243,15 +244,18 @@ unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
         };
         crate::open_url::incoming::prepare();
         HOST.with(|slot| {
-            if let Some(mut old) = slot.borrow_mut().take() { old.shutdown(env); }
+            let old = slot.borrow_mut().take();
+            if let Some(mut old) = old { old.shutdown(env); }
             let mut host = Host::new(bridge);
             PENDING_SPECS.with(|pending| {
-                if let Some(specs) = pending.borrow_mut().take() {
+                let specs = pending.borrow_mut().take();
+                if let Some(specs) = specs {
                     host.stack.set_initial(specs);
                     host.has_initial = true;
                 }
             });
-            *slot.borrow_mut() = Some(host);
+            let prev = slot.borrow_mut().replace(host);
+            drop(prev);
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
         let (pending_translucent, should_settle) = HOST.with(|slot| {
@@ -405,6 +409,12 @@ unsafe extern "system" fn native_system_appearance(
     })
 }
 
+unsafe extern "system" fn native_text_scale(env: *mut JNIEnv, this: jobject, font_scale: jfloat) {
+    jni_guard((), || {
+        dispatch(env, this, Event::TextScaleChanged(font_scale), ptr::null_mut());
+    })
+}
+
 unsafe extern "system" fn native_start(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
         dispatch(env, this, Event::Started, ptr::null_mut());
@@ -419,22 +429,22 @@ unsafe extern "system" fn native_resume(env: *mut JNIEnv, this: jobject) {
 
 unsafe extern "system" fn native_pause(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
-        HOST.with(|slot| {
-            if let Some(host) = slot.borrow_mut().as_mut() {
-                drop(host.stack.take_haptics());
-            }
+        let haptics = HOST.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            borrow.as_mut().map(|host| host.stack.take_haptics())
         });
+        drop(haptics);
         dispatch(env, this, Event::Paused, ptr::null_mut());
     })
 }
 
 unsafe extern "system" fn native_stop(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
-        HOST.with(|slot| {
-            if let Some(host) = slot.borrow_mut().as_mut() {
-                drop(host.stack.take_haptics());
-            }
+        let haptics = HOST.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            borrow.as_mut().map(|host| host.stack.take_haptics())
         });
+        drop(haptics);
         dispatch(env, this, Event::Stopped, ptr::null_mut());
     })
 }
@@ -498,16 +508,16 @@ unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || {
         let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
         HOST.with(|slot| {
-            if let Some(host) = slot.borrow_mut().as_mut() {
-                let _ = host.stack.pump();
-                #[cfg(feature = "accessibility")]
-                let _ = host.stack.a11y_receive(&mut host.a11y);
-                if !host.state.resumed { let _ = host.stack.take_haptics(); }
-                let now = host.now_secs();
-                let (apply, _) = step_selection(host, selection::Event::Tick { now });
-                if let Some(p) = apply {
-                    pending_ui = Some((Arc::clone(&host.bridge), host.current_scale(), p));
-                }
+            let mut borrow = slot.borrow_mut();
+            let Some(host) = borrow.as_mut() else { return };
+            let _ = host.stack.pump();
+            #[cfg(feature = "accessibility")]
+            let _ = host.stack.a11y_receive(&mut host.a11y);
+            if !host.state.resumed { let _ = host.stack.take_haptics(); }
+            let now = host.now_secs();
+            let (apply, _) = step_selection(host, selection::Event::Tick { now });
+            if let Some(p) = apply {
+                pending_ui = Some((Arc::clone(&host.bridge), host.current_scale(), p));
             }
         });
         if let Some((bridge, scale, p)) = pending_ui {

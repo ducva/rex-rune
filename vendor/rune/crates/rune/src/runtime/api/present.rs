@@ -241,6 +241,75 @@ impl<S: 'static> Runtime<S> {
             .map_or_else(Vec::new, |p| p.drain_released_fences_batch(max_count))
     }
 
+    /// Admission and exact rejection-reason counters for the GPU pose-only retained scroll path.
+    #[inline]
+    pub fn present_pose_telemetry(&self) -> crate::present::PoseTelemetry {
+        self.core().present_pose_telemetry()
+    }
+
+    /// Current explicit GPU pose-only fast-path state (`Full` when no presenter exists).
+    #[inline]
+    pub fn present_pose_state(&self) -> crate::present::PoseFastPathState {
+        self.core()
+            .paint
+            .present
+            .as_deref()
+            .map_or(crate::present::PoseFastPathState::Full, |p| *p.pose_state())
+    }
+
+    /// Cumulative number of root `view()` rebuilds executed by this runtime.
+    #[inline]
+    pub fn present_view_commits(&self) -> u64 {
+        self.core().commit.view_commits()
+    }
+
+    /// Headless helper arming the single-layer GPU pose state machine at `(atlas_epoch, binding_epoch) == (1, 1)`
+    /// without a GPU device (for deterministic cross-platform hit-geometry & admission unit tests).
+    #[doc(hidden)]
+    pub fn present_arm_pose_headless(
+        &mut self,
+        target_size_px: [u32; 2],
+    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
+        let frame = self
+            .present_latest_frame()
+            .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?;
+        let (armed, plan) = self
+            .core()
+            .paint
+            .present
+            .as_deref()
+            .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?
+            .plan_arm_single_layer(&frame, target_size_px, 1, 1)?;
+        match self
+            .core_mut()
+            .paint
+            .present
+            .as_deref_mut()
+            .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?
+            .commit_armed_pose(armed)
+        {
+            crate::present::PoseFastPathEffect::None => Ok(plan),
+            _ => Err(crate::present::PoseRejectReason::UnsupportedSubtree),
+        }
+    }
+
+    /// Headless helper stepping and settling one `PoseOnly` frame at `(atlas_epoch, binding_epoch) == (1, 1)`
+    /// without a GPU device.
+    #[doc(hidden)]
+    pub fn present_step_pose_headless(
+        &mut self,
+        target_size_px: [u32; 2],
+    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
+        self.core().can_pose_only_frame()?;
+        let plan = self
+            .core_mut()
+            .step_retained_pose_only(target_size_px, 1, 1)?;
+        if let Some(bridge) = self.core_mut().paint.present.as_deref_mut() {
+            bridge.note_pose_submit_succeeded(plan.encoded_frame_id);
+        }
+        Ok(plan)
+    }
+
     /// Shuts down and drops the lazy presenter (joining any native background thread cleanly).
     pub fn present_shutdown(&mut self) {
         if let Some(mut bridge) = self.core_mut().paint.present.take() {

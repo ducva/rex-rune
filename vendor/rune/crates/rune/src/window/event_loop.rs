@@ -90,6 +90,8 @@ pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptio
 /// Without a display (no `WAYLAND_DISPLAY` or `DISPLAY`, a refused X11 connection) the event
 /// loop can't be built.
 #[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
 fn event_loop_error(error: winit::error::EventLoopError) -> String {
     format!("event loop: {error}")
 }
@@ -97,6 +99,8 @@ fn event_loop_error(error: winit::error::EventLoopError) -> String {
 /// Formats an error returned by `event_loop.run_app`, preferring a captured Wayland display
 /// failure over winit's opaque `ExitFailure(code)`.
 #[cfg(any(test, not(target_arch = "wasm32")))]
+#[cold]
+#[inline(never)]
 fn format_run_error(error: winit::error::EventLoopError, display_error: Option<&str>) -> String {
     match (error, display_error) {
         (winit::error::EventLoopError::ExitFailure(_), Some(cause)) => {
@@ -223,8 +227,18 @@ fn run_configured(_: Factory, _: Args, _: LaunchConfig) -> Result<(), String> {
 #[allow(unsafe_code)]
 fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<(), String> {
     let _ = (config.accessory, config.open_inactive, config.single_instance_dbus);
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     if args.inspect_socket.is_some() {
         crate::tooling::inspect_socket::check_launch_support(crate::tooling::dev_tooling_enabled())?;
+    }
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    {
+        if args.inspect_socket.is_some() {
+            return Err(crate::tooling::inspect_socket::TOOLING_DISABLED_ERROR.to_owned());
+        }
+        if args.window_script.is_some() || args.trace.is_some() {
+            return Err(crate::tooling::WITHOUT_TOOLING.to_owned());
+        }
     }
     // A relaunch goes on once the app it restarts has exited.
     crate::render::reopen_prewarm();
@@ -240,6 +254,9 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         config.accessory,
         config.open_inactive,
         std::env::var_os("RUNE_OPEN_INACTIVE").is_some(),
+    )
+    .with_inspect_background(
+        args.inspect_background && crate::tooling::dev_tooling_enabled(),
     );
     // AppKit's saved window state would hold the first window off the screen until the app has
     // launched.
@@ -267,7 +284,9 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     #[cfg(target_os = "macos")]
     if activation.inactive {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        if activation.accessory_policy {
+        if activation.prohibited_policy {
+            builder.with_activation_policy(ActivationPolicy::Prohibited).with_default_menu(false);
+        } else if activation.accessory_policy {
             builder.with_activation_policy(ActivationPolicy::Accessory).with_default_menu(false);
         }
         builder.with_activate_ignoring_other_apps(activation.activate_ignoring_other_apps());
@@ -289,7 +308,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     // the same turn of the launch (`native_menu::bar_ready`): winit's default menu, which it
     // installs before the first window, with it. `RUNE_MENU_BEFORE_WINDOW` keeps the old order.
     #[cfg(target_os = "macos")]
-    if !config.accessory && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none() {
+    if !config.accessory && !activation.prohibited_policy && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none() {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
         crate::native_menu::bar_waits();
@@ -299,6 +318,10 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     crate::platform::portal_appearance::begin();
     let event_loop = builder.build().inspect_err(|_| { let _ = crate::render::shutdown_prewarm(); }).map_err(event_loop_error)?;
+    #[cfg(target_os = "linux")]
+    crate::platform::text_scale::set_linux_display(
+        winit::platform::wayland::EventLoopExtWayland::is_wayland(&event_loop),
+    );
     #[cfg(target_os = "macos")]
     if !beside.session() {
         let _ = crate::render::shutdown_prewarm();
@@ -327,6 +350,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
             TURN_QUEUED.store(false, std::sync::atomic::Ordering::Release);
         }
     }));
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     let inspect = if let Some(path) = args.inspect_socket.as_deref() {
         let wake_proxy = proxy.clone();
         let wake: crate::runtime::Waker = std::sync::Arc::new(move || {
@@ -337,7 +361,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
             crate::tooling::dev_tooling_enabled(),
             wake,
         )?;
-        Some(super::host::inspect::InspectBridge::new(server, args.window.clone()))
+        Some(super::host::inspect::InspectBridge::new(server, args.window.clone(), args.inspect_background))
     } else {
         None
     };
@@ -362,6 +386,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         deferred_flash_quit: Default::default(),
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         dev_state: None,
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         inspect,
     };
     crate::open_url::incoming::prepare();
@@ -371,7 +396,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     let wayland_display_ptr = winit::raw_window_handle::HasDisplayHandle::display_handle(&event_loop)
         .ok()
         .and_then(|display| match display.as_raw() {
-            winit::raw_window_handle::RawDisplayHandle::Wayland(wl) => Some(wl.display.as_ptr() as usize),
+            winit::raw_window_handle::RawDisplayHandle::Wayland(wl) => Some(wl.display.as_ptr().addr()),
             _ => None,
         });
     // Declared after `windows` so on panic unwind out of `run_app` (after winit drops
@@ -383,6 +408,15 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let dead_display_guard = DisplayCloseGuard::new(wayland_display_ptr, mark_wayland_display_dead);
+    #[cfg(target_os = "linux")]
+    let linux_display_guard = {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) { crate::render::set_linux_display_handle(None); }
+        }
+        crate::render::set_linux_display_handle(Some(event_loop.owned_display_handle()));
+        Guard
+    };
     crate::marks::mark("loop.run");
     let result = event_loop.run_app(&mut windows);
     crate::marks::mark("loop.exited");
@@ -397,6 +431,8 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     // The windows' interaction timing queued its last rollups as they closed.
     crate::tooling::interaction::flush();
     let warm_shutdown = crate::render::shutdown_prewarm();
+    #[cfg(target_os = "linux")]
+    drop(linux_display_guard);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
         crate::platform::wayland::teardown::shutdown_globals();

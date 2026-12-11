@@ -4,13 +4,15 @@ use super::*;
 mod flags;
 mod node_cold;
 mod node_pack;
+mod tables;
 mod tree_state;
 
 pub(crate) use flags::NodeFlags;
 pub(crate) use node_cold::{NodeCold, NodeRare};
-pub(crate) use node_pack::{NodePath, NodeText, ParentIdx};
+pub(crate) use node_pack::{NodeColdSlot, NodePath, NodeText, ParentIdx};
+pub(crate) use tables::NodeTables;
 pub(crate) use tree_state::TreeState;
-pub(in crate::runtime) use tree_state::HitGeomMeta;
+pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices};
 
 /// A node's place under a growth stack's row. The row's height carries vertical motion there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,24 +47,15 @@ pub(in crate::runtime) struct LivePlaceholder {
 pub(crate) struct Node {
     pub id: NodeId,
     pub path: NodePath,
-    pub key: Option<Box<str>>,
-    /// Boxed text spec, shaped layout and text epoch (allocated only on text nodes).
-    pub(super) text_node: Option<Box<NodeText>>,
+    pub key: Option<Rc<str>>,
     pub(crate) handlers: crate::cold::Cold<crate::el::Handlers>,
-    pub(super) cold: crate::cold::Cold<NodeCold>,
+    /// Combined text + cold metadata slot (`8 B` inline on 64-bit).
+    pub(super) cold: NodeColdSlot,
     pub vis: Visual,
-    /// The hover curves of the nearest `El::hover_motion_within` at or above it (or above its
-    /// anchor). Kept inline (not in `vis` or `cold`) because shells often set
-    /// `hover_motion_within` on the root view, so every descendant inherits the shared `Rc`.
-    pub(super) hover_within: Option<Rc<(Anim, Anim)>>,
     /// Layout target in root space: x0, y0, x1, y1 in points.
     pub target: [f32; 4],
     /// Layout target in parent space.
     pub local: MRect,
-    /// Padding plus border (left, top, right, bottom): text draws inside it.
-    pub(crate) inset: [f32; 4],
-    /// Inherited layout spring. Kept inline because apps set custom springs on top-level panes.
-    pub(super) motion: Spring,
     pub(super) taffy: SlotId,
     /// A new one each time it's built from its element; a node a region keeps keeps it
     /// (`paint_keep`).
@@ -74,19 +67,22 @@ pub(crate) struct Node {
     /// Compact 1-byte accessible role tag (`RoleTag::CUSTOM` reads `NodeCold::custom_role`).
     pub(super) role_tag: crate::el::RoleTag,
     pub(crate) vis_flags: crate::el::VisualFlags,
-    /// Inside an `El::inert` subtree (this element or an ancestor).
-    pub(crate) inert: bool,
-    /// Inside an `El::selection_enabled(false)` subtree no `true` reopens: its texts don't select.
-    pub(crate) selection_off: bool,
-    /// The direction it lays out in (`El::dir`, its own or inherited): right to left, its
-    /// children's x mirror inside it and its inset's sides swap.
-    pub(crate) flow: crate::el::Flow,
+    /// Per-tree table index for inherited `El::hover_motion_within` (`0` = none, `255` =
+    /// `NodeRare::hover_within_overflow`).
+    pub(super) hover_within_idx: u8,
+    /// Per-tree table index for inherited layout spring (`0` = `tok::motion::DEFAULT`, `1` =
+    /// `Spring::NONE`, `255` = `NodeRare::motion_overflow`).
+    pub(super) motion_idx: u8,
+    /// Per-tree table index for padding + border inset (`0` = `[0.0; 4]`, `255` =
+    /// `NodeRare::inset_overflow`).
+    pub(super) inset_idx: u8,
 }
 
-// Keep `Node` packed within three 64-byte cache lines on 64-bit since every window holds two
-// ping-pong `Vec<Node>` buffers (`nodes` and `spare_nodes`).
+// Keep `Node` packed at 144 bytes on 64-bit (down from 160 B, saving 16 B per node across
+// both ping-pong `Vec<Node>` buffers `nodes` and `spare_nodes`, with zero extra heap boxes
+// on keyed container nodes; text nodes and cold/memo roots share one 40 B `NodeExtra` box).
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Node>() == 192);
+const _: () = assert!(std::mem::size_of::<Node>() == 144);
 
 impl std::ops::Deref for Node {
     type Target = NodeCold;
@@ -207,11 +203,80 @@ impl Node {
     #[inline(always)] pub(super) const fn virtual_list(&self) -> bool { self.flags.has(NodeFlags::VIRTUAL_LIST) }
     #[inline(always)] pub(super) const fn virtual_items(&self) -> bool { self.flags.has(NodeFlags::VIRTUAL_ITEMS) }
     #[inline(always)] pub(super) const fn selection_group(&self) -> bool { self.flags.has(NodeFlags::SELECTION_GROUP) }
-    #[inline(always)] pub(super) const fn window_drag(&self) -> crate::el::WindowDrag { self.flags.window_drag() }
+    #[inline(always)] pub(super) fn window_drag(&self) -> crate::el::WindowDrag { self.cold.window_drag }
     #[inline(always)] pub(super) const fn ime_cursor(&self) -> bool { self.flags.has(NodeFlags::IME_CURSOR) }
     #[inline(always)] pub(super) const fn ime_option_as_alt(&self) -> crate::OptionAsAlt { self.flags.ime_option_as_alt() }
-    #[inline(always)] pub(super) const fn ime_purpose(&self) -> crate::ImePurpose { self.flags.ime_purpose() }
+    #[inline(always)] pub(super) fn ime_purpose(&self) -> crate::ImePurpose { self.cold.ime_purpose }
+    #[inline(always)] pub(crate) const fn hidden(&self) -> bool { self.flags.has(NodeFlags::HIDDEN) }
+    #[inline(always)] pub(crate) const fn inert(&self) -> bool { self.flags.has(NodeFlags::INERT) }
+    #[inline(always)] pub(in crate::runtime) fn set_inert(&mut self, on: bool) { self.flags.set(NodeFlags::INERT, on); }
+    #[inline(always)] pub(crate) const fn selection_off(&self) -> bool { self.flags.has(NodeFlags::SELECTION_OFF) }
+    #[inline(always)] pub(in crate::runtime) fn set_selection_off(&mut self, on: bool) { self.flags.set(NodeFlags::SELECTION_OFF, on); }
+    #[inline(always)] pub(crate) const fn flow(&self) -> crate::el::Flow { self.flags.flow() }
     #[inline(always)] pub(super) const fn in_flow(&self) -> bool { self.flags.has(NodeFlags::IN_FLOW) }
+    #[inline(always)] pub(in crate::runtime) const fn has_table_overflow(&self) -> bool {
+        self.motion_idx == NodeTables::OVERFLOW
+            || self.hover_within_idx == NodeTables::OVERFLOW
+            || self.inset_idx == NodeTables::OVERFLOW
+    }
+    #[inline(always)] pub(in crate::runtime) const fn has_zero_inset(&self) -> bool {
+        self.inset_idx == NodeTables::ZERO_INSET
+    }
+    #[inline] pub(in crate::runtime) fn clear_inset(&mut self) {
+        if self.inset_idx == NodeTables::OVERFLOW
+            && let Some(r) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+        {
+            r.inset_overflow = None;
+        }
+        self.inset_idx = NodeTables::ZERO_INSET;
+    }
+    #[inline] pub(in crate::runtime) fn copy_inset_from(&mut self, other: &Self) {
+        if other.inset_idx == NodeTables::OVERFLOW {
+            let val = other.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.inset_overflow);
+            self.cold_mut().rare_mut().inset_overflow = val;
+        } else if self.inset_idx == NodeTables::OVERFLOW
+            && let Some(r) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+        {
+            r.inset_overflow = None;
+        }
+        self.inset_idx = other.inset_idx;
+    }
+    #[inline] pub(in crate::runtime) fn same_inset_bits(&self, other: &Self) -> bool {
+        if self.inset_idx != other.inset_idx {
+            return false;
+        }
+        if self.inset_idx == NodeTables::OVERFLOW {
+            let a = self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.inset_overflow).unwrap_or([0.0; 4]);
+            let b = other.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.inset_overflow).unwrap_or([0.0; 4]);
+            a.map(f32::to_bits) == b.map(f32::to_bits)
+        } else {
+            true
+        }
+    }
+    #[inline] pub(in crate::runtime) fn same_motion(&self, other: &Self) -> bool {
+        if self.motion_idx != other.motion_idx {
+            return false;
+        }
+        if self.motion_idx == NodeTables::OVERFLOW {
+            let a = self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.motion_overflow);
+            let b = other.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.motion_overflow);
+            a == b
+        } else {
+            true
+        }
+    }
+    #[inline] pub(in crate::runtime) fn same_hover_within(&self, other: &Self) -> bool {
+        if self.hover_within_idx != other.hover_within_idx {
+            return false;
+        }
+        if self.hover_within_idx == NodeTables::OVERFLOW {
+            let a = self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.hover_within_overflow.as_deref());
+            let b = other.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.hover_within_overflow.as_deref());
+            a == b
+        } else {
+            true
+        }
+    }
     #[inline(always)] pub(super) const fn collapsing(&self) -> bool { self.flags.has(NodeFlags::COLLAPSING) }
     /// Effective rectangular clip axes for children (`None` when neither clipped nor scrollable).
     /// Scroll viewports always clip both axes to their viewport rect.
@@ -259,36 +324,28 @@ impl Node {
             id: old.id,
             path: NodePath::empty(),
             key: None,
-            text_node: None,
             handlers: Default::default(),
-            cold: Default::default(),
+            cold: NodeColdSlot::NONE,
             vis: Visual::default(),
-            hover_within: None,
             target: old.target,
             local: old.local,
-            inset: old.inset,
-            motion: old.motion,
             taffy: old.taffy,
             epoch: 0,
             flags: NodeFlags::moved_stub(old.flags),
             parent_idx: old.parent_idx,
             role_tag: crate::el::RoleTag::GROUP,
             vis_flags: crate::el::VisualFlags::default(),
-            inert: false,
-            selection_off: old.selection_off,
-            flow: old.flow,
+            hover_within_idx: NodeTables::NO_HOVER_WITHIN,
+            motion_idx: if old.motion_idx == NodeTables::OVERFLOW { NodeTables::DEFAULT_MOTION } else { old.motion_idx },
+            inset_idx: if old.inset_idx == NodeTables::OVERFLOW { NodeTables::ZERO_INSET } else { old.inset_idx },
         }
     }
 
     /// Its hover track's curves: its own explicit `El::hover_motion`, else the inherited
     /// `El::hover_motion_within` pair, else a theme/token default (`El::token_hover_motion`).
     #[inline]
-    pub(super) fn hover_motion(&self) -> Option<(Anim, Anim)> {
-        if self.vis.hover_motion_default {
-            self.hover_within.as_deref().or(self.vis.hover_motion.as_deref()).copied()
-        } else {
-            self.vis.hover_motion.as_deref().or(self.hover_within.as_deref()).copied()
-        }
+    pub(super) fn hover_motion(&self, tables: &NodeTables) -> Option<(Anim, Anim)> {
+        tables.node_hover_motion(self)
     }
 
     #[inline]
@@ -439,6 +496,8 @@ pub(crate) struct ScrollState {
     /// What `El::on_scroll_offset` has been told, and which handler heard it
     /// (`runtime/scroll/watch.rs`).
     pub(super) watch: super::scroll_watch::Watch,
+    /// Declarative scroll-chrome delivery state (`runtime/scroll/watch.rs`).
+    pub(super) chrome_watch: super::scroll_watch::ChromeWatch,
     /// The spring `Tx::scroll_to_with` gave the running glide, on both axes; `GLIDE` when none.
     pub(super) spring: Option<rune_motion::Spring>,
     /// An app's instant scroll (`Tx::scroll_to_instant` and the like) landed less than
@@ -446,6 +505,10 @@ pub(crate) struct ScrollState {
     /// for it to pass while the app steps its own glide frame by frame
     /// (`runtime/input/hover.rs`).
     pub(super) nudge: scroll_nudge::Nudge,
+    /// A hand scroll (wheel, trackpad pan, notch ease, fling coast, or snap settling one) moved
+    /// this viewport less than `scroll_nudge::HAND_HOLD` ago: leaves land as content scrolls off
+    /// a still pointer, while entries wait for the scroll to pause (`runtime/input/hover.rs`).
+    pub(super) hand: scroll_nudge::Nudge,
     /// One-shot per-key disarm state for `El::stick_bottom_stop_at` (`runtime/scroll/stop.rs`).
     pub(super) stop: super::scroll::stop::StopState,
     /// Retained CSS Scroll Snap target and settle-report state (`runtime/scroll/snap.rs`).
@@ -599,8 +662,70 @@ pub struct FrameStats {
     /// `virtual_items` windows without running `view`.
     pub remounts: u64,
     pub layout_nodes: usize,
+    /// Total live layout nodes (`nodes.len()`) in the most recent committed measurement pass.
+    pub layout_total_nodes: usize,
+    /// Taffy cache-miss solver evaluations summed across all actual solver passes in the most
+    /// recent commit (multi-pass solves, trailing/inline solves, retries, and fallbacks included).
+    pub layout_solver_visits: usize,
+    /// Nodes placed from Taffy `BoxLayout` geometry summed across all placement passes in the
+    /// most recent commit (excluding untouched exterior span carries).
+    pub layout_placed_nodes: usize,
+    /// Text-bearing nodes visited by the post-placement text-layout sweep summed across all
+    /// passes in the most recent commit (excluding untouched exterior kept text spans).
+    pub layout_text_visited_nodes: usize,
+    /// Canonical layout commit kind of the most recent committed measurement pass (`"rebuild"`,
+    /// `"relayout"`, `"remount_full"`, `"remount_bounded"`, or `"retained"`).
+    pub layout_commit_kind: Option<&'static str>,
+    /// Cumulative `CommitKind::Remount` commits solved strictly inside an eligible fixed-scrollport
+    /// `LayoutBoundary` without dirtying or solving exterior ancestors.
+    pub bounded_remounts: u64,
+    /// Remounts blocked from `LayoutBoundary` due to `!= 1` virtual-rows plan, `virtual_items`,
+    /// or sibling/nested virtual containers.
+    pub remount_blocked_multi_or_items: u64,
+    /// Remounts blocked from `LayoutBoundary` due to content-sizing windows, unsupported layout
+    /// engines, or font/image/scale epoch drift.
+    pub remount_blocked_sizing_or_epoch: u64,
+    /// Remounts blocked from `LayoutBoundary` due to a horizontal list, root scrollport, X-axis
+    /// scrolling, unclipped overflow, or non-zero scrollbar gutter.
+    pub remount_blocked_scrollport: u64,
+    /// Remounts blocked from `LayoutBoundary` due to non-invariant scrollport border-box style,
+    /// flex grow/shrink, baseline propagation, or intrinsic/grid ancestor coupling.
+    pub remount_blocked_boundary_style: u64,
+    /// Remounts blocked from `LayoutBoundary` due to sticky/pinned headers, escaping out-of-flow
+    /// descendants, anchored overlays, portals, `span_y_of`, `aspect_fit`, or trailing inline boxes.
+    pub remount_blocked_interior_hazard: u64,
+    /// Remounts blocked from `LayoutBoundary` due to layout reads, exterior anchors/`span_y_of`,
+    /// nested scrolls, active selection/IME/focus relocation, or active motion crossing the boundary.
+    pub remount_blocked_cross_boundary: u64,
+    /// Remounts whose speculative subtree solve was rejected before publish (e.g. synchronous
+    /// mid-pass font-epoch advance or boundary box drift) and fell back to a full-root solve.
+    pub remount_blocked_post_check: u64,
     pub glyphs: usize,
     pub shaped: u32,
+}
+
+impl FrameStats {
+    /// Total `CommitKind::Remount` commits that fell back to a full-root solve across all
+    /// `LayoutBoundary` blocker categories.
+    #[inline]
+    pub const fn remount_boundary_blocked_total(&self) -> u64 {
+        self.remount_blocked_multi_or_items
+            + self.remount_blocked_sizing_or_epoch
+            + self.remount_blocked_scrollport
+            + self.remount_blocked_boundary_style
+            + self.remount_blocked_interior_hazard
+            + self.remount_blocked_cross_boundary
+            + self.remount_blocked_post_check
+    }
+
+    #[inline]
+    pub(crate) fn reset_layout_pass(&mut self) {
+        self.layout_total_nodes = 0;
+        self.layout_solver_visits = 0;
+        self.layout_placed_nodes = 0;
+        self.layout_text_visited_nodes = 0;
+        self.layout_commit_kind = None;
+    }
 }
 #[cfg(test)]
 #[path = "width_hold_tests.rs"]

@@ -1,19 +1,24 @@
 # Vendored Rune
 
 `crates/rune` is [anomalyco/rune](https://github.com/anomalyco/rune) at
-`9917f7d5adfcb9b37f6b0f1d85a82c2a1dcb2749` (MIT, see `LICENSE`). Its `Cargo.toml`
+`2b7af1de6c9804efe8a00f9c867bb2e43aa84490` (MIT, see `LICENSE`). Its `Cargo.toml`
 expands inherited package fields and dependencies, pins internal dependencies
 to that revision, and drops the standalone crate's workspace lint reference.
-All other Rune crates and seven of upstream's nine registry patches, `winit`
-included, come from the same git revision; `accesskit_atspi_common` is Rune's
-copy at that revision with one Rex change
-([`vendor/accesskit_atspi_common`](../accesskit_atspi_common/REX-RUNE.md), see
-#271 below), and `sctk-adwaita` is left out (see `wayland-csd-frame` below).
+The other Rune crates and four of upstream's five registry patches (`winit`,
+`parley_engine`, `wgpu-hal` and `naga`) come from the same git revision.
+`sctk-adwaita` is left out (see `wayland-csd-frame` below). Since
+[#4613](https://github.com/anomalyco/rune/pull/4613), Rune's renamed
+`rune-accesskit-*` adapters are internal dependencies rather than registry
+patches. Rex overrides just
+[`rune-accesskit-atspi-common`](../rune-accesskit-atspi-common/REX-RUNE.md)
+in Rune's git source (see #271 below).
 
 Rex Rune enables `accessibility`, `dbus`, `metal-backend`, `ogg-audio`, `svg`,
 `tooling` and `x11`. It does not use Hunspell or Rune's default embedded faces, nor
-`audio-decode`, a default upstream since `bb2342cd`, because Rex plays its
-activity sounds through a system player rather than Rune's `AudioClip`.
+`audio-decode`, because Rex plays its activity sounds through a system player
+rather than Rune's `AudioClip`. Upstream now also leaves `audio-decode` and
+`ogg-audio` off by default. Rex still explicitly enables `ogg-audio`, which
+also enables `macos-media`. Rune's new default `pdf-preview` stays off in Rex.
 The app supplies the OpenCode theme's fonts; this also keeps `rune-text`
 from expecting sibling Rune assets in Nix's flat vendor tree. `tooling` keeps `--snap`,
 `--script`, and `--tree` available in release builds. Hunspell is opt-in on
@@ -54,14 +59,13 @@ registry patch: Cargo would record it as `[[patch.unused]]`, and an offline
 build from a vendored tree (Nix's `importCargoLock`, `cargo vendor`) then fails
 because the vendored source has no `sctk-adwaita` to resolve the patch against.
 Turning `wayland-csd-frame` on means adding that patch back.
-Since `4d37ba9d` the crate always depends on `procwatch` (no longer optional)
-and on the new `rune-paint` and `rune-preview` crates, none of which needs a
-system library. `rune-paint`'s build script reads six WGSL shaders from
-`../rune/src/shaders/`, which exists in Cargo's git checkout but not in Nix's
-flat vendor tree, so `nix/package.nix` copies them from this crate's
-`src/shaders/` (no Rex patch touches them) into the vendored `rune-paint`'s
-`shaders/`, the layout upstream's `scripts/publish-crates.sh` gives the
-published crate.
+The crate always depends on `procwatch`, `rune-paint` and `rune-preview`,
+none of which needs a system library. Since
+[#5377](https://github.com/anomalyco/rune/pull/5377) render code and the
+canonical shaders live in `rune-render`. `rune-paint`'s build script reads
+six WGSL files from `../rune-render/src/shaders/` in the git checkout.
+`nix/package.nix` copies them from the corresponding vendored package into
+`rune-paint`'s `shaders/`, the layout upstream uses for publication.
 Since `9917f7d5` the crate also depends on two crates split out of it:
 `rune-transfer` ([#4969](https://github.com/anomalyco/rune/pull/4969)), which
 now holds the clipboard and drag-out transport and with it `arboard` and
@@ -71,15 +75,20 @@ time), and `rune-present` ([#5039](https://github.com/anomalyco/rune/pull/5039))
 the presentation engine and frame pacing state machines, with no GPU or window
 code. `rune-present` has no build script, and `rune-transfer`'s build script
 only emits `x11` / `wayland_only` cfg flags (no asset staging); neither needs a
-new system library, so the Nix `postPatch` shader staging is unchanged. `ogg-audio`, which Rex enables, now
-also turns on upstream's new `macos-media` feature
-([#5108](https://github.com/anomalyco/rune/pull/5108)), so a Mac build keeps
-linking AVFoundation and CoreMedia as before; it has no effect elsewhere.
+new system library. Since [#5485](https://github.com/anomalyco/rune/pull/5485),
+`rune-kit` re-exports `rune-kit-core` with `studio` enabled, while the OpenCode
+theme depends on `rune-kit-core` directly. Rex keeps using the facade and the
+same `Kit` type and components. Since
+[#5513](https://github.com/anomalyco/rune/pull/5513), Rune enables wgpu's GLES
+backend on Linux and can try hardware OpenGL/GLES when hardware Vulkan is
+unavailable. Vulkan stays first and EGL is loaded lazily; the existing
+Nix `libGL` runtime path supplies EGL as well.
 
 To refresh the copy: replace `crates/rune` with upstream's at the new revision,
-expand `workspace = true` in its `Cargo.toml` from upstream's workspace table
-(internal crates become git dependencies at that revision), drop its `[lints]`
-table, then re-apply the patches below. The patched tests run in an upstream
+expand `workspace = true` in its `Cargo.toml` from upstream's workspace table,
+replace internal path dependencies (including the renamed AccessKit adapters)
+with git dependencies at that revision, drop its `[lints]` table, then
+re-apply the patches below. The patched tests run in an upstream
 checkout with this `src/` copied over it: `cargo test -p rune --lib` filtered to
 `window::present`, `present_mode`, `titlebar`, `ime_purpose`,
 `platform::preferences`, `caret_blink`, `text_scale` and `cold_tests` (the
@@ -90,21 +99,20 @@ desktop's session bus out of reach
 button layout, and an earlier test in the set starts the settings portal
 listener, which stores the desktop's own layout. Unsetting the variable is not
 enough, since zbus then finds the bus under `/run/user/<uid>/bus`. At
-`9917f7d5` 126 of the 127 selected tests passed that way, including
+`2b7af1de` all 143 selected tests passed that way, including
 `el::tx::cold_tests::default_tx_is_small_and_boxes_nothing` (400-byte ceiling;
-`Tx` is still 344 bytes with the patch, 336 without), and the patched crate
-checks for `wasm32-unknown-unknown` with and without default features. The one
-failure,
+`Tx` is 344 bytes on x86_64 Linux both with and without the patch), and the
+patched crate checks for `wasm32-unknown-unknown` with and without default
+features.
 `runtime::tests::row_baseline::system_text_scale_and_mixed_scripts_stay_baseline_aligned_and_secure_omits_tree_baseline`
-(new with upstream [#4621](https://github.com/anomalyco/rune/pull/4621), picked
-up by the `text_scale` filter), fails the same way on unpatched `9917f7d5`:
-it compares Latin and CJK baselines in the fonts installed on the machine
-(`latin=33 vs cjk=30.140625` at a 1.3 text scale with Noto Sans CJK). Checking
-it there needs that upstream checkout: alone,
-`vendor/rune/crates/rune/Cargo.toml` has no
-`[patch]` table and cannot resolve `parley_engine`. With the bus in reach on a desktop holding a
-Close-only layout, that one test passed alone but failed in
-the set, even with one test thread, so keep the bus out.
+(upstream [#4621](https://github.com/anomalyco/rune/pull/4621), picked up by
+the `text_scale` filter), which failed on unpatched `9917f7d5` by comparing
+Latin and CJK baselines in the machine's installed fonts, also passes at
+`2b7af1de`. Checking these tests needs an upstream checkout with the patches
+applied: alone, `vendor/rune/crates/rune/Cargo.toml` has no `[patch]` table and
+cannot resolve `parley_engine`. With the bus in reach on a desktop holding a
+Close-only layout, one of these tests passed alone but failed in the set, even
+with one test thread, so keep the bus out.
 
 Rex's [#271](https://github.com/shuv1337/rex-rune/issues/271) (rows a scroll
 brings into view stay missing from the accessibility tree) was not in this
@@ -119,18 +127,18 @@ missing in AccessKit's AT-SPI adapter, which re-filters only the nodes an
 update changed, while `common_filter` keeps a clipping node's child only when
 it is inside (or next to a visible sibling inside) the node's bounding box:
 rows a scroll brought in were listed as children but never registered on
-D-Bus. Rex carries the fix in its copy of `accesskit_atspi_common` (see Local
-patches). At `16074edb`, upstream Rune's adapter is unchanged and nothing
-after `9917f7d5` in `src/a11y/tree.rs` or `src/a11y/tree/` touches this.
+D-Bus. Rune renamed the adapter package, but `src/adapter.rs` is byte-for-byte
+unchanged between `9917f7d5` and `2b7af1de`. All five regression tests fail
+against the upstream adapter at the new pin, so Rex carries the same fix.
 
 ## Local patches
 
 - **Newly scrolled-in rows on AT-SPI (#271), outside this crate:** this
   crate is unchanged for it; the fix is in
-  [`vendor/accesskit_atspi_common`](../accesskit_atspi_common/REX-RUNE.md),
-  Rune's copy of that registry patch at `9917f7d5` plus a re-filter of a
-  clipping node's children when its bounds or transform change. The root
-  `Cargo.toml` names that path instead of Rune's git revision, so a Rune bump
+  [`vendor/rune-accesskit-atspi-common`](../rune-accesskit-atspi-common/REX-RUNE.md),
+  Rune's internal adapter at `2b7af1de` plus a re-filter of a clipping node's
+  children when its bounds or transform change. The root `Cargo.toml` patches
+  the adapter in Rune's git source, so a Rune bump
   re-makes that copy from the new revision (or drops it once Rune's own copy
   passes its five tests) as well as this one.
 - **System appearance in `Tx`:** native host events already update `Cx::system_dark`
@@ -164,7 +172,12 @@ after `9917f7d5` in `src/a11y/tree.rs` or `src/a11y/tree/` touches this.
   Upstream [#4650](https://github.com/anomalyco/rune/pull/4650) (`f68a6cf8`)
   boxes `Tx`'s press and drop pointer events, so unpatched `Tx` shrinks from
   368 to 336 bytes and patched `Tx` from 376 to 344, 56 bytes under the guard.
-  The patch is unchanged.
+  Upstream [#5555](https://github.com/anomalyco/rune/pull/5555) reads live
+  AppKit effective appearance under macOS Appearance Auto, where
+  `AppleInterfaceStyle` can be stale. Per-window appearance overrides stay
+  separate from the system reading. The `Tx` snapshot follows that reading
+  and preserves the new `key_platform` initializer added by
+  [#5561](https://github.com/anomalyco/rune/pull/5561).
 - **Presentation override:** upstream [#2681](https://github.com/anomalyco/rune/pull/2681)
   chooses Mailbox when a frame-callback-paced Wayland surface advertises it,
   including paced overlays, and AutoVsync otherwise by default. Rune's
@@ -215,11 +228,9 @@ after `9917f7d5` in `src/a11y/tree.rs` or `src/a11y/tree/` touches this.
   place. Upstream [#4666](https://github.com/anomalyco/rune/pull/4666)
   (`186a1b87`) adds a second Windows handover setup, a plain HWND swap chain
   for WARP (`prepare_warp_hwnd`); it configures the same native window, so it
-  also calls `surface_config_scoped` with `top_level = true`. Upstream's
-  Rune-owned Wayland `xdg_popup` surfaces
-  ([#4808](https://github.com/anomalyco/rune/pull/4808),
-  `src/platform/wayland/popup/surface.rs`) are not top-level windows and set
-  `top_level: false`, like overlays.
+  also calls `surface_config_scoped` with `top_level = true`. Rune-owned
+  Wayland `xdg_popup` surfaces ([#4808](https://github.com/anomalyco/rune/pull/4808))
+  have always kept the overlay policy.
   Through `9917f7d5` no new surface configuration call appeared: the
   patched files merged without conflicts, and upstream's changes to them (the
   per-window resource ledger, [#4987](https://github.com/anomalyco/rune/pull/4987);
@@ -228,7 +239,9 @@ after `9917f7d5` in `src/a11y/tree.rs` or `src/a11y/tree/` touches this.
   never touch the present mode. `rune-present`
   ([#5039](https://github.com/anomalyco/rune/pull/5039)) took frame timing and
   pacing out of this crate but not surface configuration, so the override
-  stays in `src/window/`.
+  stays in `src/window/`. At `2b7af1de`, popups share the renderer setup in
+  `src/popup/gpu_surface.rs`, where they still pass `top_level: false`.
+  In-place transparency changes keep the window's existing present mode.
 - **IME purpose read-back:** `Runtime::ime_purpose` reports the content purpose
   sent with the frame's `ime_area` (`El::ime_purpose`), beside the public
   `ime_area` field, so Rex's headless tests can check that the terminal caret

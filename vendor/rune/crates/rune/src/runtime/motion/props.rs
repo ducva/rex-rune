@@ -136,7 +136,7 @@ pub(in crate::runtime) fn set_group_rest(
 ) -> bool {
     let store = scene.store();
     let had = store.has(id, P_GROUP_REST);
-    let motion = motion.unwrap_or(spring.into());
+    let motion = motion.unwrap_or_else(|| spring.into());
     let quiet = quiet || matches!(motion.curve, rune_motion::Curve::Instant);
     let settled = !store.is_animating(id, P_GROUP_REST) && store.get(id, P_GROUP_REST) == Some(1.0);
     let to = group.map_or(1.0, |g| g[0]);
@@ -168,6 +168,46 @@ pub(in crate::runtime) fn land_group_fades(scene: &mut Scene, nodes: &mut [Node]
         nodes[i].set_group_fade(false);
         scene.store_mut().remove(nodes[i].id, P_GROUP_REST);
     }
+}
+
+/// Drops retreating shadows whose colour fade to transparent has settled (or whose node left
+/// the tree), removing their scene tracks and returning the node ids that changed so paint keep
+/// repaints them clean.
+pub(in crate::runtime) fn land_shadow_fades(
+    scene: &mut Scene,
+    retreating: &mut HashMap<NodeId, Vec<(u8, crate::el::Shadow)>>,
+    node_index: &NodeIndex,
+) -> Vec<NodeId> {
+    if retreating.is_empty() {
+        return Vec::new();
+    }
+    let mut changed = Vec::new();
+    retreating.retain(|&id, list| {
+        if !node_index.contains_key(&id) {
+            for &(slot, _) in list.iter() {
+                let k = slot as usize;
+                scene.store_mut().remove(id, P_SHADOWS[k]);
+                scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+            }
+            return false;
+        }
+        let before = list.len();
+        list.retain(|&(slot, _)| {
+            let k = slot as usize;
+            if scene.store().is_animating(id, P_SHADOWS[k]) {
+                true
+            } else {
+                scene.store_mut().remove(id, P_SHADOWS[k]);
+                scene.store_mut().remove(id, P_SHADOW_GEO[k]);
+                false
+            }
+        });
+        if list.len() != before {
+            changed.push(id);
+        }
+        !list.is_empty()
+    });
+    changed
 }
 
 /// The opacity factor `El::group_opacity` gives node `n` under a hover group at `group`.

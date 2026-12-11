@@ -143,7 +143,7 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
     let dark = opt_field(obj, "theme").map(|v| parse_theme(idx, v)).transpose()?;
     let prefer = opt_field(obj, "prefer").map(|v| parse_prefer_json(idx, v)).transpose()?.unwrap_or_default();
     let text_scale = opt_field(obj, "text_scale")
-        .map(|v| parse_text_scale_event(v).map_err(|e| format!("shot #{idx}: {e}")))
+        .map(|v| parse_text_scale_event(v).map_err(|e| shot_err(idx, &e)))
         .transpose()?;
     let crop = opt_field(obj, "crop").map(|v| parse_crop(idx, v)).transpose()?;
     let scale = opt_field(obj, "scale").map(|v| parse_positive_f32(idx, "scale", v)).transpose()?;
@@ -191,6 +191,7 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
                 pairs.push((secs, path));
             }
             pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            out.reserve(pairs.len());
             for (secs, path) in pairs {
                 out.push(make(Some(secs), path));
             }
@@ -208,6 +209,13 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
         }
     }
     Ok(())
+}
+
+/// `shot #idx: detail`, built out of line: only a rejected plan pays for it.
+#[cold]
+#[inline(never)]
+fn shot_err(idx: usize, detail: &str) -> String {
+    format!("shot #{idx}: {detail}")
 }
 
 fn opt_field<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value> {
@@ -250,7 +258,7 @@ fn parse_variant(idx: usize, val: &Value) -> Result<String, String> {
 fn parse_dims(idx: usize, field: &str, val: &Value) -> Result<(f32, f32), String> {
     if let Some(s) = val.as_str() {
         let parsed = if field == "stage" { parse_stage(s) } else { parse_size(s) };
-        return parsed.map_err(|e| format!("shot #{idx}: {e}"));
+        return parsed.map_err(|e| shot_err(idx, &e));
     }
     if let Some(items) = val.as_array() && items.len() == 2 {
         let w = parse_positive_f32(idx, field, &items[0])?;
@@ -281,7 +289,7 @@ fn parse_theme(idx: usize, val: &Value) -> Result<bool, String> {
 
 fn parse_prefer_json(idx: usize, val: &Value) -> Result<PreferPrefs, String> {
     match val {
-        Value::String(s) => parse_prefer(s).map_err(|e| format!("shot #{idx}: {e}")),
+        Value::String(s) => parse_prefer(s).map_err(|e| shot_err(idx, &e)),
         Value::Array(items) => {
             let mut merged = PreferPrefs::default();
             for item in items {
@@ -290,12 +298,12 @@ fn parse_prefer_json(idx: usize, val: &Value) -> Result<PreferPrefs, String> {
                         "shot #{idx}: \"prefer\" array entries must be \"reduce-motion\", \"reduce-transparency\", or \"increase-contrast\""
                     ));
                 };
-                let one = parse_prefer(s).map_err(|e| format!("shot #{idx}: {e}"))?;
+                let one = parse_prefer(s).map_err(|e| shot_err(idx, &e))?;
                 merged = one.merge(merged);
             }
             Ok(merged)
         }
-        Value::Object(_) => parse_prefer_event(val).map_err(|e| format!("shot #{idx}: {e}")),
+        Value::Object(_) => parse_prefer_event(val).map_err(|e| shot_err(idx, &e)),
         _ => Err(format!(
             "shot #{idx}: \"prefer\" must be a comma-separated string, array of names, or boolean object"
         )),
@@ -339,15 +347,24 @@ fn parse_crop(idx: usize, val: &Value) -> Result<PlanCrop, String> {
             return Err(format!("shot #{idx}: \"crop\" must not be empty"));
         }
         if s.contains(',') {
-            let parts: Vec<f64> = s
-                .split(',')
-                .map(|p| p.trim().parse::<f64>())
-                .collect::<Result<_, _>>()
-                .map_err(|_| format!("shot #{idx}: \"crop\" must be a key/path or x,y,w,h in points"))?;
-            if parts.len() != 4 {
+            // Parsed into a fixed array, no `Vec`: every part must parse (first error wins, as
+            // a collect would), then exactly 4 must be present.
+            let mut rect = [0.0f64; 4];
+            let mut count = 0usize;
+            for part in s.split(',') {
+                let v = part
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("shot #{idx}: \"crop\" must be a key/path or x,y,w,h in points"))?;
+                if let Some(slot) = rect.get_mut(count) {
+                    *slot = v;
+                }
+                count += 1;
+            }
+            if count != 4 {
                 return Err(format!("shot #{idx}: \"crop\" rectangle must have 4 values (x,y,w,h)"));
             }
-            return parse_crop_rect_f32(idx, [parts[0], parts[1], parts[2], parts[3]]);
+            return parse_crop_rect_f32(idx, rect);
         }
         return Ok(PlanCrop::Key(s.to_owned()));
     }

@@ -85,7 +85,7 @@ jobs:
       - name: Vendored AT-SPI adapter tests
         # A re-copy at a Rune bump must bring the #271 tests back with the patch.
         run: |
-          manifest=vendor/accesskit_atspi_common/Cargo.toml
+          manifest=vendor/rune-accesskit-atspi-common/Cargo.toml
           cargo test --locked --manifest-path "$manifest" -- --list > "$RUNNER_TEMP/atspi-tests.txt"
           for name in \
             scrolling_a_clipping_view_adds_rows_it_brings_into_view \
@@ -94,7 +94,7 @@ jobs:
             rows_are_registered_before_announced_and_announced_before_unregistered \
             a_focused_control_stays_while_its_group_scrolls_away_and_back; do
             grep -qx "adapter::tests::$name: test" "$RUNNER_TEMP/atspi-tests.txt" \
-              || { echo "::error::#271 test $name is missing from vendor/accesskit_atspi_common"; exit 1; }
+              || { echo "::error::#271 test $name is missing from $manifest"; exit 1; }
           done
           cargo test --locked --manifest-path "$manifest"
       - name: Acceptance fixture cleanup and isolation

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use super::*;
-use crate::{InlineImage, Pixels, PillStyle, TextCase, text};
+use crate::{InlineImage, PillStyle, Pixels, Span, TextCase, text};
 
 fn spec_of(el: crate::El) -> TextSpec { el.text.as_deref().expect("a text").clone() }
 
@@ -231,8 +231,8 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
     use crate::{Cx, El, Env, Ime, Key, KeyEvent, Runtime, TextEdit, TextStyle, Tx, text_input};
 
     // Struct size guardrails.
-    assert_eq!(std::mem::size_of::<El>(), 192);
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 192);
+    assert_eq!(std::mem::size_of::<El>(), 160);
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
     assert!(std::mem::size_of::<Tx>() <= 400);
     assert_eq!(std::mem::size_of::<TextSpec>(), 112);
     assert!(std::mem::size_of::<TextCold>() <= 96);
@@ -336,9 +336,8 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
     fn view(s: &App, _: &mut Cx<App>) -> El {
         crate::el()
             .size(300.0, if s.tick > 0 { 121.0 } else { 120.0 })
-            .child(crate::memo::memo("field-memo", s.ver, || {
+            .child(crate::memo::memo("f", s.ver, || {
                 text_input(&s.edit, TextStyle::new(14.0, 400.0))
-                    .key("f")
                     .placeholder("empty", Color::WHITE)
                     .size(240.0, 48.0)
                     .on_edit(|a: &mut App| &mut a.edit)

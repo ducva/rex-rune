@@ -20,12 +20,8 @@ use super::super::types::{PopupAnchorRect, PopupFallbackReason, PopupId, PopupIn
 #[cfg_attr(
     not(any(
         test,
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        )
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
     )),
     allow(dead_code)
 )]
@@ -41,6 +37,7 @@ pub(crate) enum PresentOutcome {
     /// Presentation was deferred because a `wl_surface.frame` callback is already in flight.
     /// Wakes automatically when `wl_callback.done` emits [`BackendEvent::FrameReady`]; no timer
     /// retry is needed while waiting.
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     DeferredForFrameCallback,
 }
 
@@ -52,14 +49,11 @@ impl PresentOutcome {
 
 /// Internal backend events surfaced from platform queues to [`super::PopupHost::poll_events`].
 #[cfg_attr(
-    not(any(
-        test,
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        )
+    not(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
     )),
     allow(dead_code)
 )]
@@ -117,6 +111,17 @@ pub(crate) enum BackendEvent {
         wheel: WheelInput,
     },
     OutsidePointerPress,
+    #[cfg_attr(not(any(test, target_os = "windows", x11)), allow(dead_code))]
+    ParentMoved,
+    #[cfg_attr(not(any(test, target_os = "windows", x11)), allow(dead_code))]
+    ParentMinimized,
+    #[cfg_attr(
+        not(any(test, target_os = "windows", target_os = "macos", x11)),
+        allow(dead_code)
+    )]
+    ParentDeactivated,
+    #[cfg_attr(not(any(test, target_os = "windows", x11)), allow(dead_code))]
+    ParentClosed,
     KeyboardFocus {
         id: PopupId,
         focused: bool,
@@ -126,36 +131,49 @@ pub(crate) enum BackendEvent {
         mods: Mods,
         modifier_state: KeyModifierState,
     },
-    KeyboardKey {
-        id: PopupId,
-        seat: u32,
-        serial: u32,
-        physical: Option<PhysicalKeyCode>,
-        logical: Option<KeyEvent>,
-        text: Option<String>,
-        consumed_mods: Mods,
-        logical_modifier: Option<Modifier>,
-        mods: Mods,
-        modifier_state: KeyModifierState,
-        pressed: bool,
-        repeat: bool,
-    },
+    KeyboardKey(Box<BackendKeyEvent>),
     SeatRemoved {
         seat: u32,
     },
     DisplayLost,
 }
 
+/// Boxed payload for [`BackendEvent::KeyboardKey`] so high-rate pointer and frame events in popup
+/// backend queues stay `<= 56 B`.
+#[cfg_attr(
+    not(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BackendKeyEvent {
+    pub id: PopupId,
+    pub seat: u32,
+    pub serial: u32,
+    pub physical: Option<PhysicalKeyCode>,
+    pub logical: Option<KeyEvent>,
+    pub text: Option<String>,
+    pub consumed_mods: Mods,
+    pub logical_modifier: Option<Modifier>,
+    pub mods: Mods,
+    pub modifier_state: KeyModifierState,
+    pub pressed: bool,
+    pub repeat: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
+
 /// Request handed to a [`PopupBackend`] when opening a popup.
 #[cfg_attr(
     not(any(
         test,
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        )
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
     )),
     allow(dead_code)
 )]
@@ -165,7 +183,14 @@ pub(crate) struct BackendOpenRequest<'a> {
     pub placement: &'a PopupPlacement,
     pub scale_factor: f32,
     pub grab: Option<(u32, u32)>,
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     pub grab_required: bool,
+    pub passive: bool,
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows", x11)),
+        allow(dead_code)
+    )]
+    pub dismiss_on_escape: bool,
 }
 
 /// Host-side platform abstraction for native anchored popup surfaces.
@@ -402,6 +427,7 @@ impl PopupBackend for WaylandBackend {
             req.placement,
             req.scale_factor,
             grab,
+            req.passive,
         )?;
         self.display_ptr = Some(opened.display_ptr);
         Ok(opened.grab_attached)
@@ -490,7 +516,7 @@ impl PopupBackend for WaylandBackend {
         let Some(ptr) = self.display_ptr else {
             return Vec::new();
         };
-        use crate::platform::wayland::popup::wire::WirePopupEvent;
+        use crate::platform::wayland::popup::wire::{WireKeyEvent, WirePopupEvent};
         crate::platform::wayland::popup::wire::drain_events(ptr, self.host_id)
             .into_iter()
             .map(|ev| match ev {
@@ -557,33 +583,36 @@ impl PopupBackend for WaylandBackend {
                     mods,
                     modifier_state,
                 },
-                WirePopupEvent::KeyboardKey {
-                    id,
-                    seat,
-                    serial,
-                    physical,
-                    logical,
-                    text,
-                    consumed_mods,
-                    logical_modifier,
-                    mods,
-                    modifier_state,
-                    pressed,
-                    repeat,
-                } => BackendEvent::KeyboardKey {
-                    id,
-                    seat,
-                    serial,
-                    physical,
-                    logical,
-                    text,
-                    consumed_mods,
-                    logical_modifier,
-                    mods,
-                    modifier_state,
-                    pressed,
-                    repeat,
-                },
+                WirePopupEvent::KeyboardKey(key) => {
+                    let WireKeyEvent {
+                        id,
+                        seat,
+                        serial,
+                        physical,
+                        logical,
+                        text,
+                        consumed_mods,
+                        logical_modifier,
+                        mods,
+                        modifier_state,
+                        pressed,
+                        repeat,
+                    } = *key;
+                    BackendEvent::KeyboardKey(Box::new(BackendKeyEvent {
+                        id,
+                        seat,
+                        serial,
+                        physical,
+                        logical,
+                        text,
+                        consumed_mods,
+                        logical_modifier,
+                        mods,
+                        modifier_state,
+                        pressed,
+                        repeat,
+                    }))
+                }
                 WirePopupEvent::SeatRemoved { seat } => BackendEvent::SeatRemoved { seat },
                 WirePopupEvent::DisplayLost => BackendEvent::DisplayLost,
             })
@@ -599,19 +628,21 @@ impl PopupBackend for WaylandBackend {
     }
 }
 
-#[cfg(not(all(
-    unix,
-    not(target_os = "macos"),
-    not(target_os = "ios"),
-    not(target_os = "android")
+#[cfg(target_os = "macos")]
+pub(super) type MacBackend = crate::platform::macos::popup::MacPopupBackend;
+
+#[cfg(target_os = "windows")]
+pub(super) type Win32Backend = crate::platform::win32::popup::Win32PopupBackend;
+
+#[cfg(not(any(
+    target_os = "windows",
+    all(unix, not(target_os = "ios"), not(target_os = "android"))
 )))]
 pub(super) struct UnsupportedBackend;
 
-#[cfg(not(all(
-    unix,
-    not(target_os = "macos"),
-    not(target_os = "ios"),
-    not(target_os = "android")
+#[cfg(not(any(
+    target_os = "windows",
+    all(unix, not(target_os = "ios"), not(target_os = "android"))
 )))]
 impl PopupBackend for UnsupportedBackend {
     fn is_supported(&self, _: Option<&WindowHandle>, _: f32) -> bool {
@@ -679,18 +710,17 @@ impl PopupBackend for UnsupportedBackend {
 }
 
 pub(super) enum HostBackend {
-    #[cfg(all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    ))]
+    #[cfg(target_os = "macos")]
+    Mac(MacBackend),
+    #[cfg(x11)]
+    Unix(super::unix::UnixDesktopBackend),
+    #[cfg(wayland_only)]
     Wayland(WaylandBackend),
-    #[cfg(not(all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
+    #[cfg(target_os = "windows")]
+    Win32(Win32Backend),
+    #[cfg(not(any(
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
     )))]
     Unsupported(UnsupportedBackend),
     #[cfg(test)]
@@ -700,18 +730,17 @@ pub(super) enum HostBackend {
 impl HostBackend {
     pub(super) fn as_ref(&self) -> &dyn PopupBackend {
         match self {
-            #[cfg(all(
-                unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
-                not(target_os = "android")
-            ))]
+            #[cfg(target_os = "macos")]
+            Self::Mac(b) => b,
+            #[cfg(x11)]
+            Self::Unix(b) => b,
+            #[cfg(wayland_only)]
             Self::Wayland(b) => b,
-            #[cfg(not(all(
-                unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
-                not(target_os = "android")
+            #[cfg(target_os = "windows")]
+            Self::Win32(b) => b,
+            #[cfg(not(any(
+                target_os = "windows",
+                all(unix, not(target_os = "ios"), not(target_os = "android"))
             )))]
             Self::Unsupported(b) => b,
             #[cfg(test)]
@@ -721,18 +750,17 @@ impl HostBackend {
 
     pub(super) fn as_mut(&mut self) -> &mut dyn PopupBackend {
         match self {
-            #[cfg(all(
-                unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
-                not(target_os = "android")
-            ))]
+            #[cfg(target_os = "macos")]
+            Self::Mac(b) => b,
+            #[cfg(x11)]
+            Self::Unix(b) => b,
+            #[cfg(wayland_only)]
             Self::Wayland(b) => b,
-            #[cfg(not(all(
-                unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
-                not(target_os = "android")
+            #[cfg(target_os = "windows")]
+            Self::Win32(b) => b,
+            #[cfg(not(any(
+                target_os = "windows",
+                all(unix, not(target_os = "ios"), not(target_os = "android"))
             )))]
             Self::Unsupported(b) => b,
             #[cfg(test)]

@@ -35,10 +35,11 @@ pub(super) fn fetch(late: Vec<String>, share: bool, wake: impl Fn() + Clone + 's
     let wake: Rc<dyn Fn()> = Rc::new(wake);
     let later = LATER.with_borrow_mut(|later| {
         later.ready = Some((share, wake.clone()));
-        later.seen.extend(late.iter().cloned());
+        later.seen.extend_from_slice(&late);
         std::mem::take(&mut later.asked)
     });
-    let late: Vec<String> = late.into_iter().chain(later).collect();
+    let mut late = late;
+    late.extend(later);
     if !late.is_empty() {
         load(late, false, share, move || wake());
     }
@@ -82,10 +83,19 @@ fn load(urls: Vec<String>, all_or_none: bool, share: bool, wake: impl FnOnce() +
         (url, bytes)
     }).collect();
     wasm_bindgen_futures::spawn_local(async move {
-        let mut faces = Vec::new();
+        let mut faces = Vec::with_capacity(files.len());
         for (url, bytes) in files {
             match wasm_bindgen_futures::JsFuture::from(bytes).await {
-                Ok(bytes) => faces.push(js_sys::Uint8Array::new(&bytes).to_vec()),
+                Ok(bytes) => {
+                    match super::page_fonts::decode_fetched_font(
+                        &url,
+                        js_sys::Uint8Array::new(&bytes).to_vec(),
+                    ) {
+                        Some(decoded) => faces.push(decoded),
+                        None if all_or_none => return,
+                        None => {}
+                    }
+                }
                 Err(e) if all_or_none => {
                     let note = format!("rune: {url} did not load, so text outside Latin, Greek and Cyrillic draws in fallback fonts:");
                     web_sys::console::warn_2(&note.into(), &e);

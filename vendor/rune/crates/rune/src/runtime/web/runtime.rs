@@ -254,7 +254,7 @@ impl RuntimeCore {
     /// for the next: layout, visibility, rows shown, a selection's change) waits for the display.
     fn web_needs_event(action: &Action) -> bool {
         matches!(action, Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..)
-            | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Touch(..) | Action::Dismiss(_) | Action::ScrimWheelDismiss(_)
+            | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Touch(..) | Action::GestureArena(..) | Action::Dismiss(_) | Action::ScrimWheelDismiss(_)
             | Action::FieldMenu(..) | Action::Files(_) | Action::Paste(..) | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::ClipboardFormats(..) | Action::ClipboardFormatRead(..) | Action::FileDialog(..) | Action::UserPresence(..) | Action::Key { .. }
             | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur
             | Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)))
@@ -293,8 +293,8 @@ impl RuntimeCore {
         let tx = &self.frame.pending;
         if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur
             || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some()
-                || cold.copy.is_some() || cold.paste || !cold.clipboard_reads.is_empty() || !cold.primary_selection_reads.is_empty() || !cold.clipboard_formats_reads.is_empty() || !cold.clipboard_format_reads.is_empty() || !cold.primary_format_reads.is_empty() || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty()
-                || !cold.open_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
+                || cold.copy.is_some() || cold.paste > 0 || !cold.clipboard_reads.is_empty() || !cold.primary_selection_reads.is_empty() || !cold.clipboard_formats_reads.is_empty() || !cold.clipboard_format_reads.is_empty() || !cold.primary_format_reads.is_empty() || !cold.pick_reads.is_empty() || !cold.gpu_resource_reads.is_empty() || cold.release_damage_copy || !cold.highlight_reads.is_empty()
+                || !cold.open_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.anim_completions.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
             return None;
         }
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
@@ -326,7 +326,7 @@ impl RuntimeCore {
         let eligible = |j: usize| -> Option<&crate::el::InputSpec> {
             if j == focused_idx { return None; }
             let node = &self.tree.nodes[j];
-            if node.inert || self.node_disabled(j) || self.is_node_read_only(j) { return None; }
+            if node.inert() || self.node_disabled(j) || self.is_node_read_only(j) { return None; }
             if self.credential_scope(j) != scope { return None; }
             let inp = node.input.as_deref()?;
             if inp.access.is_none() || matches!(inp.autofill, Some(crate::Autofill::Off | crate::Autofill::OneTimeCode)) {
@@ -455,6 +455,16 @@ impl RuntimeCore {
     /// a stale blur never clears a field that took focus afterwards.
     pub(crate) fn web_field_blur(&mut self, key: &str) -> bool {
         if key.is_empty() || self.kbd.focus.path() != Some(key) || self.focused_input().is_none() {
+            return false;
+        }
+        self.frame.queue.push(Action::Blur);
+        true
+    }
+
+    /// Blurs any focused Rune control when the canvas lost DOM focus to an external host element
+    /// under `App::preserve_host_focus(true)`.
+    pub(crate) fn web_canvas_blur(&mut self) -> bool {
+        if !self.has_focus() {
             return false;
         }
         self.frame.queue.push(Action::Blur);

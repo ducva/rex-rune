@@ -132,6 +132,26 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_paint_keep_strict(&mut self, strict: bool) { self.core_mut().paint.set_paint_keep_strict(strict); }
 
+    /// Debug builds: copy kept subtrees from the previous frame, matching release builds, instead
+    /// of repainting every kept node to run the self-check (the debug default).
+    ///
+    /// Intended for downstream headless test suites that want release-like paint cost and frames;
+    /// the self-check is skipped while enabled, so keep a separate pass with it off (optionally
+    /// with `RUNE_PAINT_KEEP_STRICT=1` or [`Self::set_paint_keep_strict`]). No-op in release
+    /// builds.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    /// rt.set_paint_keep_copies(true);
+    /// rt.frame(0.0);
+    /// rt.frame(1.0 / 60.0);
+    /// assert_eq!(rt.paint_keep_mismatches(), 0);
+    /// ```
+    #[inline(always)]
+    pub fn set_paint_keep_copies(&mut self, copies: bool) { self.core_mut().set_paint_keep_copies(copies); }
+
     /// Debug builds: total `PaintKeep` self-check mismatches observed on this runtime across both
     /// unshifted and scroll-shifted copies. Always `0` in release builds.
     #[inline(always)]
@@ -165,6 +185,16 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub fn motion_elements(&self, out: &mut Vec<MotionElement>) { self.core().motion_elements(out); }
+
+    /// Completed motion events ([`MotionEvent::Completed`](crate::MotionEvent::Completed)) drained
+    /// since the last [`Self::take_motion_events`] call.
+    #[inline(always)]
+    pub fn motion_events(&self) -> &[rune_motion::MotionEvent] { self.core().motion_events() }
+
+    /// Takes and clears the completed motion events
+    /// ([`MotionEvent::Completed`](crate::MotionEvent::Completed)) drained since the last call.
+    #[inline(always)]
+    pub fn take_motion_events(&mut self) -> Vec<rune_motion::MotionEvent> { self.core_mut().take_motion_events() }
 
     #[inline(always)]
     pub fn element_path(&self, id: NodeId) -> Option<(&str, Option<&str>)> { self.core().element_path(id) }
@@ -286,6 +316,60 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn take_copy_request(&mut self) -> Option<crate::ClipboardWrite> { self.core_mut().take_copy_request() }
+
+    /// Takes and clears outbound interactive clipboard paste requests queued by `Cmd/Ctrl+V`,
+    /// `Shift+Insert` (off macOS), platform edit-menu paste, or
+    /// [`Tx::request_paste`](crate::Tx::request_paste), in FIFO order.
+    ///
+    /// Custom and headless hosts without a built-in clipboard backend should drain these requests
+    /// after each [`Self::frame`] or [`Self::update`] and answer each one with
+    /// [`Self::complete_paste`]; native desktop/web hosts and [`Self::use_clipboard`] drain them
+    /// automatically.
+    ///
+    /// ```
+    /// use rune::{ClipboardContent, Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     String::new(),
+    ///     |_: &String, _| el().on_paste(|s: &mut String, text, _| *s = text.to_owned()),
+    ///     (40.0, 40.0),
+    ///     Env::default(),
+    /// );
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.request_paste());
+    /// let reqs = rt.take_paste_requests();
+    /// assert_eq!(reqs.len(), 1);
+    /// assert!(rt.take_paste_requests().is_empty());
+    /// assert!(rt.complete_paste(reqs[0].id, Some(ClipboardContent::new("hello"))));
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state, "hello");
+    /// ```
+    #[inline(always)]
+    pub fn take_paste_requests(&mut self) -> Vec<PasteRequest> { self.core_mut().take_paste_requests() }
+
+    /// Resolves an outbound [`PasteRequest`] drained from [`Self::take_paste_requests`],
+    /// delivering `content` (when `Some`) and flushing any buffered keyboard or IME input in FIFO
+    /// order ahead of later queued actions.
+    ///
+    /// Passing `None` cancels the wait immediately (for example when the clipboard is empty or
+    /// access is denied) and releases the keystroke ordering barrier without waiting for the
+    /// timeout. Any HTML in `content` is sanitised as external clipboard data, matching
+    /// [`Self::paste_content`]. Unknown, cancelled, evicted, or duplicate `id`s are safely
+    /// ignored. Returns `true` when any paste or buffered input was queued for the next
+    /// [`Self::frame`].
+    #[inline(always)]
+    pub fn complete_paste(&mut self, id: u64, content: Option<crate::ClipboardContent>) -> bool {
+        self.core_mut().complete_paste(id, content)
+    }
+
+    /// Whether any interactive paste request is still waiting for a clipboard reply behind the
+    /// keystroke ordering barrier.
+    ///
+    /// While `true`, [`Self::wake_deadline`] and [`Self::next_wake`] include the pending paste's
+    /// logical-clock timeout so custom hosts wake to release buffered keystrokes if a reply never
+    /// arrives.
+    #[inline(always)]
+    pub fn has_pending_paste(&self) -> bool { self.core().has_pending_paste() }
 
     /// Takes and clears the pending window-close, quit, or relaunch request
     /// ([`Tx::close_window`], [`Tx::quit`], [`Tx::relaunch`]), leaving `shell_request` empty.

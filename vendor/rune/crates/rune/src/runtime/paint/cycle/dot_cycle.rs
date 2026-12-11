@@ -46,6 +46,8 @@ pub(in crate::runtime) struct CaDotCandidate {
     /// Instance index right after this node's own non-dot instances; every later primitive sits
     /// at `>= after_instance`.
     pub(in crate::runtime::paint) after_instance: usize,
+    /// Eligible retained layers already captured before this candidate during `build()`.
+    pub(in crate::runtime::paint) retained_slot: usize,
     pub(in crate::runtime::paint) rect: [f32; 4],
     pub(in crate::runtime::paint) visible_edges: [f32; 4],
     pub(in crate::runtime::paint) content_clip: [f32; 4],
@@ -272,11 +274,11 @@ fn instance_overlaps_rect(q: &Instance, vis: [f32; 4]) -> bool {
     b[2] > vis[0] && b[0] < vis[2] && b[3] > vis[1] && b[1] < vis[3]
 }
 
-fn candidate_overlapped(cand: &CaDotCandidate, instances: &[Instance], surfaces: &[crate::native_surface::SurfaceDraw]) -> bool {
+fn candidate_overlapped(cand: &CaDotCandidate, after_instance: usize, instances: &[Instance], surfaces: &[crate::native_surface::SurfaceDraw]) -> bool {
     let vis = cand.visible_edges;
-    if instances[cand.after_instance..].iter().any(|q| instance_overlaps_rect(q, vis)) { return true; }
+    if instances[after_instance..].iter().any(|q| instance_overlaps_rect(q, vis)) { return true; }
     surfaces.iter().any(|s| {
-        s.before_instance as usize >= cand.after_instance && {
+        s.before_instance as usize >= after_instance && {
             let b = intersect([s.rect[0], s.rect[1], s.rect[0] + s.rect[2], s.rect[1] + s.rect[3]], s.clip);
             b[2] > vis[0] && b[0] < vis[2] && b[3] > vis[1] && b[1] < vis[3]
         }
@@ -338,7 +340,7 @@ impl RuntimeCore {
         let Some(spec) = self.tree.nodes[p.i].vis.cold.get().and_then(|c| c.dot_cycle.as_deref()).copied() else { return };
         if !(spec.view.is_finite() && spec.view > 0.0 && p.w > 0.0 && p.h > 0.0 && spec.color.a > 0.0) { return; }
         let n = &self.tree.nodes[p.i];
-        let (node_id, continuous, mirror_x) = (n.id, n.vis_flags.continuous_corners(), n.flow == crate::el::Flow::Rtl);
+        let (node_id, continuous, mirror_x) = (n.id, n.vis_flags.continuous_corners(), n.flow() == crate::el::Flow::Rtl);
         let node_time_scale = self.scene.store().node_time_scale(node_id);
         let wakes = !self.reduced_motion && p.loop_vis && p.base_opacity >= 1.0 / 255.0 && spec.has_animated_dots();
         let visible_edges = intersect(p.r, intersect(p.content_clip, p.vp));
@@ -351,7 +353,7 @@ impl RuntimeCore {
         let in_cached_subtree = p.in_cache || self.paint.cache_inside_scratch.get(p.i).copied().unwrap_or(false);
         let ca_eligible = self.paint.native_dot_cycles && !self.paint.is_snapshot() && !self.reduced_motion
             && self.frame.live.visible() && self.time_scale > 0.0 && node_time_scale > 0.0 && self.paint.srgb_blend
-            && !self.paint.has_active_retained_layers() && self.motion.flying.is_empty() && self.motion.flights().is_empty()
+            && !self.paint.is_capturing_retained() && !self.paint.has_manual_retained_layers() && self.motion.flying.is_empty() && self.motion.flights().is_empty()
             && !self.subtree_exiting(p.i) && self.modal_member(p.i)
             && !p.in_open_layer && !p.isolate && !in_cached_subtree && !p.skip_paint
             && p.turn_index == 0 && p.direct_shape_turn.is_none() && p.cover.is_none() && (p.sc - 1.0).abs() <= 1e-5
@@ -368,6 +370,7 @@ impl RuntimeCore {
         if ca_eligible {
             let cand = CaDotCandidate {
                 node: p.i, id: node_id, after_instance: self.instances.len(),
+                retained_slot: self.paint.eligible_retained_capture_count(),
                 rect: [p.r[0], p.r[1], p.w, p.h], visible_edges, content_clip: p.content_clip,
                 color: spec.color, opacity: 1.0, srgb: self.paint.srgb_blend,
                 continuous, mirror_x, mark: p.mark, wakes, node_time_scale, spec,
@@ -413,13 +416,15 @@ impl RuntimeCore {
     pub(in crate::runtime::paint) fn keep_copy_dot_cycles(
         &mut self, i: usize, o: usize, len: usize, was_inst0: u32, new_inst0: usize, shift_px: [f32; 2],
     ) {
-        if self.paint.keep.prev_dot_cycles.is_empty() { return; }
+        let prev_len = self.paint.keep.prev_dot_cycles.len();
+        if prev_len == 0 { return; }
         let end_o = o + len;
-        let matches: Vec<KeptDotCycle> = self.paint.keep.prev_dot_cycles.iter()
-            .filter(|kd| kd.node >= o && kd.node < end_o).cloned().collect();
-        for kd in matches {
+        for idx in 0..prev_len {
+            let kd = &self.paint.keep.prev_dot_cycles[idx];
+            if kd.node < o || kd.node >= end_o { continue; }
             let new_node = i + (kd.node - o);
-            match kd.kind {
+            let kind = kd.kind.clone();
+            match kind {
                 KeptDotKind::Gpu(mut g) => {
                     g.slot.node = new_node;
                     g.slot.first_inst = g.slot.first_inst - was_inst0 as usize + new_inst0;
@@ -434,6 +439,7 @@ impl RuntimeCore {
                 KeptDotKind::Ca(mut cand) => {
                     cand.node = new_node;
                     cand.after_instance = cand.after_instance - was_inst0 as usize + new_inst0;
+                    cand.retained_slot = self.paint.eligible_retained_capture_count();
                     cand.rect[0] += shift_px[0];
                     cand.rect[1] += shift_px[1];
                     cand.visible_edges[0] += shift_px[0];
@@ -448,12 +454,27 @@ impl RuntimeCore {
     }
 
     /// Adjusts `PaintKeep::dot_cycles` when a layer opened at `start` folds into its lone primitive.
-    pub(in crate::runtime::paint) fn unmark_dot_cycles_after(k: &mut PaintKeep, start: usize) {
+    pub(in crate::runtime::paint) fn unmark_dot_cycles_after(k: &mut PaintKeep, start: usize, owner_slot: u8) {
         for kd in &mut k.dot_cycles {
+            if k.recs.get(kd.node).is_some_and(|r| r.capture_slot != owner_slot) { continue; }
             match &mut kd.kind {
                 KeptDotKind::Gpu(g) if g.slot.first_inst > start => g.slot.first_inst -= 1,
                 KeptDotKind::Ca(c) if c.after_instance > start => c.after_instance -= 1,
                 _ => {}
+            }
+        }
+    }
+
+    /// Rebases GPU `KeptDotCycle` instance offsets inside a closing eligible retained capture.
+    pub(in crate::runtime::paint) fn rebase_retained_dot_cycles(
+        k: &mut PaintKeep, start_node: usize, end_node: usize, inst_start: usize, slot: u8,
+    ) {
+        for kd in &mut k.dot_cycles {
+            if kd.node < start_node || kd.node >= end_node { continue; }
+            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot != slot) { continue; }
+            if let KeptDotKind::Gpu(g) = &mut kd.kind {
+                g.slot.first_inst = g.slot.first_inst.saturating_sub(inst_start);
+                g.steppable = false;
             }
         }
     }
@@ -503,35 +524,56 @@ impl RuntimeCore {
         }
         if self.paint.ca_dot_candidates.is_empty() { return; }
         let candidates = std::mem::take(&mut self.paint.ca_dot_candidates);
+        let retained_active = self.paint.has_active_retained_layers();
+        let retained_busy = self.paint.has_busy_retained_layers();
         let mut fallbacks = Vec::new();
         for cand in candidates {
-            if candidate_overlapped(&cand, &self.instances, &self.surfaces) {
-                fallbacks.push(cand);
+            let base_at = cand.after_instance;
+            let comp_at = if retained_active {
+                self.paint
+                    .present
+                    .as_deref()
+                    .map_or(base_at, |b| b.composited_offset_for_capture(base_at, cand.retained_slot))
+                    .min(self.instances.len())
+            } else {
+                base_at
+            };
+            if retained_busy || candidate_overlapped(&cand, comp_at, &self.instances, &self.surfaces) {
+                fallbacks.push((cand, base_at, comp_at));
             } else {
                 self.paint.host_dot_cycles.push(cand.to_host_draw());
             }
         }
         if fallbacks.is_empty() { return; }
         let mut scratch = Vec::with_capacity(32);
-        for cand in fallbacks.into_iter().rev() {
+        for (cand, base_at, at) in fallbacks.into_iter().rev() {
             scratch.clear();
             let count = emit_gpu_dots(
                 &mut scratch, &cand.spec, cand.rect, cand.mirror_x, cand.continuous,
                 cand.color, cand.opacity, cand.srgb, cand.content_clip, [0; 4], self.clock, self.reduced_motion,
             );
-            let at = cand.after_instance;
             if count > 0 {
                 let first_rect = scratch[0].rect;
-                self.instances.splice(at..at, scratch.drain(..));
+                self.instances.splice(at..at, scratch.iter().copied());
                 if self.track_marks {
                     if self.marks.len() < at { self.marks.resize(at, 0); }
                     self.marks.splice(at..at, std::iter::repeat_n(cand.mark, count));
                     if cand.mark != 0 { self.paint.has_compositor_markers = true; }
                 }
+                if retained_active && let Some(bridge) = self.paint.present.as_deref_mut() {
+                    bridge.insert_base_instances_at_capture(
+                        base_at,
+                        cand.retained_slot,
+                        &scratch,
+                        self.track_marks.then_some(cand.mark),
+                    );
+                }
                 for s in &mut self.surfaces { if s.before_instance as usize >= at { s.before_instance += count as u32; } }
                 for es in &mut self.paint.element_shaders { if es.layer_instance as usize >= at { es.layer_instance += count as u32; } }
                 for lm in &mut self.paint.layer_masks { if lm.layer_instance as usize >= at { lm.layer_instance += count as u32; } }
                 for mb in &mut self.paint.layer_motion_blurs { if mb.layer_instance as usize >= at { mb.layer_instance += count as u32; } }
+                for sfb in &mut self.paint.layer_scroll_fade_blurs { sfb.shift_instances_from(at as u32, count as u32); }
+                for bf in &mut self.paint.backdrop_filters { if bf.instance as usize >= at { bf.instance += count as u32; } }
                 self.paint.keep.cycles.shift_after(at, count);
                 self.paint.keep.off_once = true;
                 self.paint.keep.recording = false;

@@ -14,25 +14,45 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::Range;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use rustc_hash::FxHashMap;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::Ime::{
-    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR, IMR_CONFIRMRECONVERTSTRING,
-    IMR_DOCUMENTFEED, IMR_RECONVERTSTRING, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, RECONVERTSTRING,
+    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR,
+    GCS_CURSORPOS, IMECHARPOSITION, IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
+    IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED, IMR_QUERYCHARPOSITION, IMR_RECONVERTSTRING,
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, RECONVERTSTRING,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{WM_IME_COMPOSITION, WM_IME_REQUEST, WM_NCDESTROY};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, WM_IME_COMPOSITION, WM_IME_REQUEST, WM_NCDESTROY,
+};
 
 use crate::edit::{Clause, ImeText};
 
 const SUBCLASS: usize = 0x5255_4e49; // "RUNI"
 
-/// One window's published text and the findings waiting for the runtime.
+const _: () = {
+    assert!(GCS_COMPSTR == super::WINDOWS_GCS_COMPSTR);
+    assert!(GCS_COMPATTR == super::WINDOWS_GCS_COMPATTR);
+    assert!(GCS_COMPCLAUSE == super::WINDOWS_GCS_COMPCLAUSE);
+    assert!(GCS_CURSORPOS == super::WINDOWS_GCS_CURSORPOS);
+    assert!(IMN_CHANGECANDIDATE == super::WINDOWS_IMN_CHANGECANDIDATE);
+    assert!(IMN_CLOSECANDIDATE == super::WINDOWS_IMN_CLOSECANDIDATE);
+    assert!(IMN_OPENCANDIDATE == super::WINDOWS_IMN_OPENCANDIDATE);
+    assert!(IMR_QUERYCHARPOSITION == super::WINDOWS_IMR_QUERYCHARPOSITION);
+};
+
+/// One window's published text, cursor area, and findings waiting for the runtime.
 #[derive(Default)]
 struct Window {
     text: Option<ImeText>,
+    /// The focused field's logical IME caret/clause rect `[x, y, w, h]` and fallback scale.
+    cursor_area: Option<([f32; 4], f64)>,
     /// The last composition string read and its clauses.
     clauses: Option<(String, Vec<Clause>)>,
     /// A reconversion's range of the field's text, in bytes.
@@ -40,7 +60,7 @@ struct Window {
 }
 
 thread_local! {
-    static WINDOWS: RefCell<HashMap<usize, Window>> = RefCell::new(HashMap::new());
+    static WINDOWS: RefCell<FxHashMap<usize, Window>> = RefCell::new(FxHashMap::default());
 }
 
 fn key(window: &winit::window::Window) -> Option<(HWND, usize)> {
@@ -52,18 +72,42 @@ fn key(window: &winit::window::Window) -> Option<(HWND, usize)> {
 /// time.
 pub(crate) fn sync(window: &winit::window::Window, text: Option<ImeText>) {
     let Some((hwnd, k)) = key(window) else { return };
-    WINDOWS.with_borrow_mut(|all| {
-        if !all.contains_key(&k) {
+    WINDOWS.with_borrow_mut(|all| match all.entry(k) {
+        Entry::Occupied(mut entry) => entry.get_mut().text = text,
+        Entry::Vacant(slot) => {
             // SAFETY: this thread's live window; the subclass removes its entry when the window goes.
-            if unsafe { SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) } == 0 { return; }
+            if unsafe { SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) } == 0 {
+                return;
+            }
+            slot.insert(Window::default()).text = text;
         }
-        all.entry(k).or_default().text = text;
+    });
+}
+
+/// Publishes the focused field's logical cursor area and fallback scale factor for
+/// `IMR_QUERYCHARPOSITION`, or clears it when IME is disabled.
+pub(crate) fn sync_cursor_area(window: &winit::window::Window, area: Option<([f32; 4], f64)>) {
+    let Some((hwnd, k)) = key(window) else { return };
+    WINDOWS.with_borrow_mut(|all| match all.entry(k) {
+        Entry::Occupied(mut entry) => entry.get_mut().cursor_area = area,
+        Entry::Vacant(slot) => {
+            if area.is_none() {
+                return;
+            }
+            // SAFETY: this thread's live window; the subclass removes its entry when the window goes.
+            if unsafe { SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) } == 0 {
+                return;
+            }
+            slot.insert(Window::default()).cursor_area = area;
+        }
     });
 }
 
 /// The clauses Windows gave composition `preedit`, if it's the one last read.
 pub(crate) fn take_clauses(window: &winit::window::Window, preedit: &str) -> Vec<Clause> {
-    let Some((_, k)) = key(window) else { return Vec::new() };
+    let Some((_, k)) = key(window) else {
+        return Vec::new();
+    };
     WINDOWS.with_borrow_mut(|all| match all.get_mut(&k).and_then(|w| w.clauses.take()) {
         Some((text, clauses)) if text == preedit => clauses,
         _ => Vec::new(),
@@ -96,42 +140,79 @@ pub(crate) fn has_rtl_keyboard_layout() -> bool {
         .any(|&hkl| super::is_rtl_primary_lang_id((hkl as usize as u16) & 0x03ff))
 }
 
-unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+unsafe extern "system" fn procedure(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
     match message {
-        WM_IME_COMPOSITION if lparam as u32 & GCS_COMPSTR != 0 => {
+        WM_IME_COMPOSITION if super::windows_composition_has_preedit_update(lparam) => {
             // SAFETY: this window's own input context, released at once.
             let clauses = unsafe { read_clauses(hwnd) };
-            WINDOWS.with_borrow_mut(|all| { if let Some(w) = all.get_mut(&(hwnd as usize)) { w.clauses = clauses; } });
+            WINDOWS.with_borrow_mut(|all| {
+                if let Some(w) = all.get_mut(&(hwnd as usize)) {
+                    w.clauses = clauses;
+                }
+            });
         }
         WM_IME_REQUEST if matches!(wparam as u32, IMR_RECONVERTSTRING | IMR_DOCUMENTFEED) => {
             let feed = wparam as u32 == IMR_DOCUMENTFEED;
-            let answer = WINDOWS.with_borrow(|all| all.get(&(hwnd as usize)).and_then(|w| w.text.clone()));
+            let answer =
+                WINDOWS.with_borrow(|all| all.get(&(hwnd as usize)).and_then(|w| w.text.clone()));
             if let Some(text) = answer {
-                // SAFETY: `lparam` is null (asking the size) or the input method's buffer of that size.
-                return unsafe { reconvert_string(&text, feed, lparam as *mut RECONVERTSTRING) };
+                // Null stays null, so `reconvert_string` answers the size and reads nothing.
+                let rs = std::ptr::with_exposed_provenance_mut::<RECONVERTSTRING>(lparam as usize);
+                // SAFETY: `lparam` is null (asking the size) or the input method's buffer of that
+                // size; `reconvert_string` touches it only by raw place reads and writes.
+                return unsafe { reconvert_string(&text, feed, rs) };
             }
         }
         WM_IME_REQUEST if wparam as u32 == IMR_CONFIRMRECONVERTSTRING && lparam != 0 => {
             WINDOWS.with_borrow_mut(|all| {
-                let Some(w) = all.get_mut(&(hwnd as usize)) else { return };
+                let Some(w) = all.get_mut(&(hwnd as usize)) else {
+                    return;
+                };
                 let Some(text) = &w.text else { return };
-                // SAFETY: the input method's RECONVERTSTRING, as this window wrote it.
-                let rs = unsafe { &*(lparam as *const RECONVERTSTRING) };
-                if let Some(range) = super::confirm_reconvert_range(
-                    &text.text,
-                    text.start,
-                    rs.dwCompStrOffset,
-                    rs.dwCompStrLen,
-                ) {
+                let rs = std::ptr::with_exposed_provenance::<RECONVERTSTRING>(lparam as usize);
+                // SAFETY: `lparam` is non-zero: the input method's RECONVERTSTRING, as this window
+                // wrote it. The two fields are copied out by raw place reads, so no reference to
+                // the input method's buffer is created.
+                let (offset, len) = unsafe {
+                    (
+                        (&raw const (*rs).dwCompStrOffset).read(),
+                        (&raw const (*rs).dwCompStrLen).read(),
+                    )
+                };
+                if let Some(range) =
+                    super::confirm_reconvert_range(&text.text, text.start, offset, len)
+                {
                     w.select = Some(range);
                 }
             });
             return 1;
         }
+        WM_IME_REQUEST if wparam as u32 == IMR_QUERYCHARPOSITION && lparam != 0 => {
+            let area =
+                WINDOWS.with_borrow(|all| all.get(&(hwnd as usize)).and_then(|w| w.cursor_area));
+            if let Some((rect, fallback_scale)) = area {
+                let pos = std::ptr::with_exposed_provenance_mut::<IMECHARPOSITION>(lparam as usize);
+                // SAFETY: `lparam` points to the input method's `IMECHARPOSITION` buffer;
+                // `query_char_position` validates alignment and `dwSize` before writing, and
+                // touches it only by raw place reads and writes.
+                return unsafe { query_char_position(hwnd, rect, fallback_scale, pos) };
+            }
+        }
         WM_NCDESTROY => {
-            WINDOWS.with_borrow_mut(|all| { all.remove(&(hwnd as usize)); });
+            WINDOWS.with_borrow_mut(|all| {
+                all.remove(&(hwnd as usize));
+            });
             // SAFETY: removes this subclass from the window it was installed on.
-            unsafe { RemoveWindowSubclass(hwnd, Some(procedure), SUBCLASS); }
+            unsafe {
+                RemoveWindowSubclass(hwnd, Some(procedure), SUBCLASS);
+            }
         }
         _ => {}
     }
@@ -145,10 +226,14 @@ unsafe fn read_clauses(hwnd: HWND) -> Option<(String, Vec<Clause>)> {
     // SAFETY: the caller's window; the context is released before returning.
     unsafe {
         let himc = ImmGetContext(hwnd);
-        if himc.is_null() { return None; }
+        if himc.is_null() {
+            return None;
+        }
         let read = |what: u32| -> Vec<u8> {
             let n = ImmGetCompositionStringW(himc, what, std::ptr::null_mut(), 0);
-            if n <= 0 { return Vec::new(); }
+            if n <= 0 {
+                return Vec::new();
+            }
             let mut buf = vec![0u8; n as usize];
             let got = ImmGetCompositionStringW(himc, what, buf.as_mut_ptr().cast(), n as u32);
             buf.truncate(got.max(0) as usize);
@@ -169,13 +254,17 @@ unsafe fn reconvert_string(text: &ImeText, feed: bool, rs: *mut RECONVERTSTRING)
     let units: Vec<u16> = text.text.encode_utf16().collect();
     let head = std::mem::size_of::<RECONVERTSTRING>();
     let size = head + (units.len() + 1) * 2;
-    if rs.is_null() { return size as LRESULT; }
+    if rs.is_null() {
+        return size as LRESULT;
+    }
     let (start_u16, len_u16) = super::reconvert_utf16_range(text, feed);
     let offset_bytes = start_u16.saturating_mul(2);
     // SAFETY: the input method's buffer holds `size` bytes: the struct, then the string.
     unsafe {
-        if ((*rs).dwSize as usize) < size { return 0; }
-        *rs = RECONVERTSTRING {
+        if ((&raw const (*rs).dwSize).read() as usize) < size {
+            return 0;
+        }
+        rs.write(RECONVERTSTRING {
             dwSize: size as u32,
             dwVersion: 0,
             dwStrLen: units.len() as u32,
@@ -184,10 +273,73 @@ unsafe fn reconvert_string(text: &ImeText, feed: bool, rs: *mut RECONVERTSTRING)
             dwCompStrOffset: offset_bytes,
             dwTargetStrLen: len_u16,
             dwTargetStrOffset: offset_bytes,
-        };
+        });
         let out = rs.cast::<u8>().add(head).cast::<u16>();
         std::ptr::copy_nonoverlapping(units.as_ptr(), out, units.len());
-        *out.add(units.len()) = 0;
+        out.add(units.len()).write(0);
     }
     size as LRESULT
+}
+
+/// Answers `IMR_QUERYCHARPOSITION` by populating `IMECHARPOSITION` (`pt`, `cLineHeight`,
+/// `rcDocument`) in screen pixels from the window's synced logical IME caret/clause rect.
+/// Returns `1` on success and `0` when the buffer is invalid or client geometry cannot be read.
+unsafe fn query_char_position(
+    hwnd: HWND,
+    area: [f32; 4],
+    fallback_scale: f64,
+    pos: *mut IMECHARPOSITION,
+) -> LRESULT {
+    if pos.is_null() || !pos.is_aligned() {
+        return 0;
+    }
+    let expected_size = std::mem::size_of::<IMECHARPOSITION>() as u32;
+    // SAFETY: `pos` is non-null, aligned, and points to the caller's `IMECHARPOSITION` header
+    // whose leading `dwSize` field states the caller's buffer size in bytes.
+    let caller_size = unsafe { (&raw const (*pos).dwSize).read() };
+    if caller_size < expected_size {
+        return 0;
+    }
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `hwnd` is this live window and `client` is a valid stack `RECT`.
+    if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
+        return 0;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: `hwnd` is this live window and `origin` is a valid stack `POINT`.
+    if unsafe { ClientToScreen(hwnd, &mut origin) } == 0 {
+        return 0;
+    }
+    // SAFETY: `GetDpiForWindow` returns this window's DPI (`96` = `1.0`) or `0` on failure.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale = super::windows_dpi_scale(dpi, fallback_scale);
+    let Some(mapped) = super::windows_ime_char_position(
+        area,
+        scale,
+        [client.left, client.top, client.right, client.bottom],
+        [origin.x, origin.y],
+    ) else {
+        return 0;
+    };
+    // SAFETY: `caller_size >= size_of::<IMECHARPOSITION>()` was verified above; preserve
+    // caller-supplied `dwSize` and `dwCharPos` while writing the output geometry fields.
+    unsafe {
+        (&raw mut (*pos).pt).write(POINT {
+            x: mapped.pt[0],
+            y: mapped.pt[1],
+        });
+        (&raw mut (*pos).cLineHeight).write(mapped.line_height);
+        (&raw mut (*pos).rcDocument).write(RECT {
+            left: mapped.document[0],
+            top: mapped.document[1],
+            right: mapped.document[2],
+            bottom: mapped.document[3],
+        });
+    }
+    1
 }

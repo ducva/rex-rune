@@ -20,6 +20,7 @@
 //! host currently displays it. On Windows, if initial registration fails while Explorer is
 //! unavailable, the hidden top-level window stays alive and registers automatically once
 //! `TaskbarCreated` arrives. The Linux backend needs the default `dbus` feature.
+use std::path::PathBuf;
 #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
 use std::sync::Arc;
 
@@ -58,6 +59,9 @@ mod sni_state;
 #[cfg(any(target_os = "windows", test))]
 #[path = "tray/win32_state.rs"]
 mod win32_state;
+#[cfg(any(target_os = "macos", test))]
+#[path = "tray/file_drop.rs"]
+mod file_drop;
 
 #[path = "tray/icon.rs"]
 mod icon;
@@ -309,6 +313,10 @@ pub enum TrayEvent {
     /// transitions between pending and registered (for example after `TaskbarCreated`). Never
     /// emitted on macOS, where [`Tray::host_shown`] is `Some(true)` from construction.
     HostChanged(bool),
+    /// Local files or folders dropped onto the tray icon (macOS opt-in via
+    /// [`TraySpec::accept_file_drops`]). Emitted once per accepted drop without activating the app,
+    /// opening a window, or reading file contents.
+    FilesDropped(Vec<PathBuf>),
 }
 
 #[derive(Clone, Debug)]
@@ -322,6 +330,8 @@ pub struct TraySpec {
     pub(crate) icon: TrayIcon,
     pub(crate) menu: Vec<TrayItem>,
     pub(crate) menu_on_primary_click: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) accept_file_drops: bool,
 }
 impl TraySpec {
     pub fn new(id: impl Into<String>, title: impl Into<String>, icon: TrayIcon) -> Self {
@@ -333,6 +343,7 @@ impl TraySpec {
             icon,
             menu: Vec::new(),
             menu_on_primary_click: false,
+            accept_file_drops: false,
         }
     }
     pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self { self.tooltip = tooltip.into(); self }
@@ -348,6 +359,12 @@ impl TraySpec {
     /// [`TrayEvent::Activate`].
     pub fn menu_on_primary_click(mut self, enabled: bool) -> Self {
         self.menu_on_primary_click = enabled;
+        self
+    }
+    /// Opts into accepting local file drops on the tray icon (macOS only), emitting
+    /// [`TrayEvent::FilesDropped`]. Off by default; unsupported (no-op) on other platforms.
+    pub fn accept_file_drops(mut self, enabled: bool) -> Self {
+        self.accept_file_drops = enabled;
         self
     }
 }
@@ -595,19 +612,38 @@ pub(super) fn win32_menu_label(label: &str) -> String {
 /// with interior NULs stripped.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(super) fn win32_menu_label_with_shortcut(label: &str, shortcut: Option<&Shortcut>) -> String {
-    let base = win32_menu_label(label);
-    match shortcut {
-        Some(shortcut) => {
-            let hint: String = shortcut
-                .menu_keycaps()
-                .join("+")
-                .chars()
-                .filter(|&c| c != '\0')
-                .collect();
-            if hint.is_empty() { base } else { format!("{base}\t{hint}") }
+    let mut base = win32_menu_label(label);
+    if let Some(shortcut) = shortcut {
+        let caps = shortcut.menu_keycaps();
+        let mut wrote_any = false;
+        for (i, cap) in caps.iter().enumerate() {
+            if i > 0 {
+                if !wrote_any {
+                    base.push('\t');
+                    wrote_any = true;
+                }
+                base.push('+');
+            }
+            if !cap.contains('\0') {
+                if !cap.is_empty() {
+                    if !wrote_any {
+                        base.push('\t');
+                        wrote_any = true;
+                    }
+                    base.push_str(cap);
+                }
+            } else {
+                for ch in cap.chars().filter(|&c| c != '\0') {
+                    if !wrote_any {
+                        base.push('\t');
+                        wrote_any = true;
+                    }
+                    base.push(ch);
+                }
+            }
         }
-        None => base,
     }
+    base
 }
 
 /// Encodes `text` as UTF-16 code units fitting in `max_units` without splitting a surrogate pair

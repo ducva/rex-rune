@@ -83,6 +83,7 @@ impl RuntimeCore {
                     | Action::AtBottom(..)
                     | Action::ScrollSnap(..)
                     | Action::GrowthSettled(..)
+                    | Action::AnimComplete { .. }
                     | Action::FarFromBottom(..)
             ))
     }
@@ -117,6 +118,12 @@ impl RuntimeCore {
     }
     pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] {
         self.paint.layer_motion_blurs()
+    }
+    pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] {
+        self.paint.layer_scroll_fade_blurs()
+    }
+    pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
+        self.paint.backdrop_filters()
     }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
@@ -188,6 +195,7 @@ impl RuntimeCore {
                         | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..)
                         | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::FarFromBottom(..)
                         | Action::SelectionChange(..)
+                        | Action::AnimComplete { .. }
                 ) || (!q.input && matches!(q.action, Action::Hover(..)))
                 {
                     self.frame.queue.push_queued(q);
@@ -263,6 +271,7 @@ impl RuntimeCore {
         let shaped0 = self.text.shaped;
         self.settled = false;
         self.motion.clear_landing_holds();
+        self.motion.landed.begin_frame();
         // `RUNE_LOOP_CHECK=1`: the frame that runs instead of a checked step samples at its clock
         // and animation time so the two compare one instant.
         let check_t = self.paint.take_cycle_check_t();
@@ -296,19 +305,23 @@ impl RuntimeCore {
         self.motion.keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
         let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock) || self.pointer.mouse_long_press_deadline().is_some_and(|d| d <= self.clock);
+        let due_arena = self.pointer.gesture_arena_deadline().is_some_and(|d| d <= self.clock);
         let due_help = self.pointer.help_wait_due(self.clock);
         let due_repeat = self.pointer.press_repeat_due(self.clock);
         let due_keymap = self.kbd.keymap.pending_due(self.clock);
-        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_help || due_repeat || due_keymap, live_woke);
+        let due_paste = self.edit.paste_queue.pending_due(self.clock);
+        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_arena || due_help || due_repeat || due_keymap || due_paste, live_woke);
         self.frame.drain_due_wakes(due);
         self.fire_hover_delays();
         self.fire_press_repeat();
         self.fire_edge_scroll();
         self.fire_drag_edge_scroll();
         self.fire_autoscroll();
+        self.fire_gesture_arena_clock(app);
         self.fire_touch_hold(app);
         self.fire_mouse_long_press();
         self.fire_keymap_timeout();
+        self.fire_paste_timeout();
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
         // the checker brought back show without the view running again.
         let (wake, spell_marked) = crate::spell::pause::tick(&mut self.edit.spell_watch, self.clock);
@@ -477,7 +490,7 @@ impl RuntimeCore {
             #[cfg(debug_assertions)]
             if ran_other || besides || ran_layout || read_moved { self.frame.clear_live_check(); }
             let tracing = self.tracing();
-            self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, &mut tx);
+            self.motion.capture_flights(&self.tree.nodes, &self.tree.tables, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, &mut tx);
             self.capture_highlight_read_anchors(&mut tx);
             self.capture_keeps(&mut tx);
             let flag = |on: bool, bit: u16| if on { bit } else { 0 };
@@ -575,6 +588,8 @@ impl RuntimeCore {
         self.frame.queue.extend(changes);
         if self.needs_frame_interaction() {
             self.update_interaction(None);
+        } else {
+            self.land_carried_interaction();
         }
         #[cfg(test)]
         if let Some(publish) = tests::MID_FRAME.with(|hook| hook.borrow_mut().take()) { publish(); }
@@ -605,10 +620,17 @@ impl RuntimeCore {
             && !self.settled && self.commit.commits == commits0;
         self.paint.fast.frame_quiet = frame_no_commit && !live_woke && !live_pending;
         self.paint.fast.frame_pixels_candidate = frame_no_commit && !live_mutated;
+        self.paint.fast.frame_active_shape_candidate = frame_no_commit
+            && !frame_had_input
+            && !live_mutated
+            && !self.needs_commit()
+            && !self.commit.relayout
+            && !self.text.async_fallbacks_ready();
         let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved;
         if self.paint.has_presenter() { animating |= self.step_retained_present_after_motion(); }
         self.paint.fast.frame_quiet = false;
         self.paint.fast.frame_pixels_candidate = false;
+        self.paint.fast.frame_active_shape_candidate = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);
         }
@@ -681,6 +703,7 @@ impl RuntimeCore {
         let had_drag = self.pointer.press_held().is_some_and(|h| h.drag_handler.is_some());
         let start = self.frame.queue.len();
         self.cancel_pointer();
+        self.pointer.mark_gesture_arena_cancelled_through();
         let queued = self.frame.queue.split_off(start);
         for q in queued {
             let _input = crate::input::time::scope(q.at);
@@ -713,7 +736,7 @@ impl RuntimeCore {
         self.latch_requests(app, tx);
         deferred.restore_into(tx);
         let tracing = self.tracing();
-        self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
+        self.motion.capture_flights(&self.tree.nodes, &self.tree.tables, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
         match self.commit.pending_settle() {
             commit::PendingSettle::PinBottom => tx.settle(),
             commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),

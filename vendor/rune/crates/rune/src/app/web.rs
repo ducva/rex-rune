@@ -38,13 +38,16 @@ impl GpuFallbackStage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuFallback {
     stage: GpuFallbackStage,
-    reason: String,
+    reason: Box<str>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<GpuFallback>() == 24);
 
 impl GpuFallback {
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn new(stage: GpuFallbackStage, reason: impl Into<String>) -> Self {
-        Self { stage, reason: reason.into() }
+        Self { stage, reason: reason.into().into_boxed_str() }
     }
 
     /// Which GPU lifecycle stage failed.
@@ -61,6 +64,54 @@ impl GpuFallback {
 /// Default HTML attribute name emitted for [`El::test_id`](crate::El::test_id).
 pub(crate) const DEFAULT_TEST_ID_ATTRIBUTE: &str = "data-testid";
 
+const RESERVED_TEST_ID_ATTRS: &[&str] = &[
+    "id",
+    "class",
+    "style",
+    "role",
+    "href",
+    "src",
+    "srcset",
+    "sizes",
+    "alt",
+    "title",
+    "type",
+    "name",
+    "value",
+    "tabindex",
+    "inert",
+    "hidden",
+    "disabled",
+    "readonly",
+    "required",
+    "placeholder",
+    "autocomplete",
+    "autocorrect",
+    "autocapitalize",
+    "inputmode",
+    "spellcheck",
+    "dir",
+    "lang",
+    "start",
+    "target",
+    "rel",
+    "width",
+    "height",
+    "loading",
+    "decoding",
+    "wrap",
+    "novalidate",
+    "slot",
+    "is",
+    "contenteditable",
+    "draggable",
+    "popover",
+];
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 /// Validates and normalizes an HTML attribute name for [`App::test_id_attribute`].
 /// Returns `None` (falling back to [`DEFAULT_TEST_ID_ATTRIBUTE`]) for empty strings, non-ASCII or
 /// unsafe characters, HTML `on*` event handlers, `aria-*`, `data-rune-*`, or attributes managed
@@ -73,24 +124,14 @@ pub(crate) fn normalize_test_id_attribute(attr: &str) -> Option<String> {
     {
         return None;
     }
-    let lower = attr.to_ascii_lowercase();
-    if (lower.starts_with("on") && !lower.contains('-'))
-        || lower.starts_with("aria-")
-        || lower.starts_with("data-rune-")
-        || matches!(
-            lower.as_str(),
-            "id" | "class" | "style" | "role" | "href" | "src" | "srcset" | "sizes"
-                | "alt" | "title" | "type" | "name" | "value" | "tabindex" | "inert"
-                | "hidden" | "disabled" | "readonly" | "required" | "placeholder"
-                | "autocomplete" | "autocorrect" | "autocapitalize" | "inputmode"
-                | "spellcheck" | "dir" | "lang" | "start" | "target" | "rel"
-                | "width" | "height" | "loading" | "decoding" | "wrap" | "novalidate"
-                | "slot" | "is" | "contenteditable" | "draggable" | "popover"
-        )
+    if (starts_with_ignore_ascii_case(attr, b"on") && !bytes.contains(&b'-'))
+        || starts_with_ignore_ascii_case(attr, b"aria-")
+        || starts_with_ignore_ascii_case(attr, b"data-rune-")
+        || RESERVED_TEST_ID_ATTRS.iter().any(|r| attr.eq_ignore_ascii_case(r))
     {
         return None;
     }
-    Some(lower)
+    Some(attr.to_ascii_lowercase())
 }
 
 /// `App::on_gpu_fallback`'s hook, run on the browser's main thread when a web app permanently
@@ -99,7 +140,8 @@ pub(crate) type OnGpuFallback = Box<dyn FnMut(&GpuFallback)>;
 
 /// `fonts` and one more, kept for the life of the process as `AppSpec::fonts` requires.
 pub(crate) fn with_font(fonts: &'static [&'static [u8]], bytes: Vec<u8>) -> &'static [&'static [u8]] {
-    let mut all = fonts.to_vec();
+    let mut all = Vec::with_capacity(fonts.len() + 1);
+    all.extend_from_slice(fonts);
     all.push(Box::leak(bytes.into_boxed_slice()));
     Box::leak(all.into_boxed_slice())
 }
@@ -185,11 +227,43 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Add a font file (TrueType or OpenType, not WOFF) to [`AppSpec::fonts`] by URL, so a web
+    /// On web, lets pointer clicks, hovers, and wheel events over empty or transparent regions of
+    /// this canvas pass through (`pointer-events: none`) to underlying host DOM elements while
+    /// interactive Rune surfaces (buttons, inputs, popovers, menus, scroll views, tooltips, drop
+    /// zones, `.hit()` panels, disabled controls, and active presses, drags, or pointer captures)
+    /// reliably intercept pointer events (`pointer-events: auto`).
+    ///
+    /// Pair with [`WindowOptions::transparent`](crate::WindowOptions::transparent) when mounting a
+    /// Rune overlay (such as a floating menu or HUD) above host HTML. Full-viewport overlays with
+    /// `click_through_empty(true)` keep `document.body` scrollable, preserve `document.title`, and
+    /// do not steal initial DOM focus on mount. Ignored in [`Self::web_document`] mode and on
+    /// native platforms. Defaults to `false`.
+    pub fn click_through_empty(mut self, enabled: bool) -> Self {
+        self.click_through_empty = enabled;
+        self
+    }
+
+    /// On web, prevents Rune from forcibly claiming keyboard focus on the canvas during mount,
+    /// background redraws, or non-focusing pointer clicks and taps, keeping focus on the host page
+    /// until the user explicitly enters Rune (such as tabbing onto the canvas, clicking a focusable
+    /// Rune text field or control, or opening a Rune menu).
+    ///
+    /// When focus later leaves Rune (for example on `Escape`, blurring a Rune text field or
+    /// control, or dismissing a Rune menu), DOM focus is released back to the host page instead of
+    /// moving onto the canvas. Preserves any `tabindex` attribute the host page set on `<canvas>`.
+    /// Composes with [`Self::click_through_empty`] and [`WindowOptions::transparent`](crate::WindowOptions::transparent).
+    /// Ignored in [`Self::web_document`] mode and on native platforms. Defaults to `false`.
+    pub fn preserve_host_focus(mut self, enabled: bool) -> Self {
+        self.preserve_host_focus = enabled;
+        self
+    }
+
+    /// Add a font file (TrueType, OpenType, or WOFF2) to [`AppSpec::fonts`] by URL, so a web
     /// app shares one download with the page's own `@font-face`. On web the browser fetches
-    /// it, relative to the page, while the GPU starts, and the first frame waits for it; a
-    /// font that fails to load is reported in the console and skipped. On native a path or a
-    /// `file:` URL is read now, as [`ImageCache::url`](crate::ImageCache::url) reads one.
+    /// it, relative to the page, while the GPU starts, and the first frame waits for it; WOFF2
+    /// payloads are decoded with bounded size limits and a font that fails to load or decode is
+    /// reported in the console and skipped. On native a path or a `file:` URL is read now, as
+    /// [`ImageCache::url`](crate::ImageCache::url) reads one.
     pub fn font_url(mut self, url: &str) -> Self {
         #[cfg(target_arch = "wasm32")]
         self.font_urls.push(url.to_owned());
@@ -201,9 +275,10 @@ impl<S: 'static> App<S> {
     /// [`Self::font_url`] for a font the first frame doesn't need, such as one a setting picks:
     /// on web the browser fetches it once the first frame is up, so it costs the page neither
     /// download size nor start time. Until it arrives, text that names its family sets in the
-    /// slot's fallback (Inter, IBM Plex Mono); then every window takes it up on its next frame,
-    /// in place of any registered face of the same family, width, style and weight. A font that
-    /// fails to load is reported in the console and skipped. On native it's [`Self::font_url`].
+    /// slot's fallback (embedded Inter / IBM Plex Mono when enabled, or browser/system fonts);
+    /// then every window takes it up on its next frame, in place of any registered face of the
+    /// same family, width, style and weight. A font that fails to load or decode is reported in
+    /// the console and skipped. On native it's [`Self::font_url`].
     pub fn font_url_later(self, url: &str) -> Self {
         #[cfg(target_arch = "wasm32")]
         {

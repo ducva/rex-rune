@@ -13,10 +13,11 @@ impl El {
     /// with no monospace font installed and none bundled—lines shape eagerly instead) while staying
     /// one selectable text element in its own direction.
     ///
-    /// Silently falls back to a single layout when the text does not wrap, is truncated or
-    /// line-clamped, is live (`El::live` / `El::advance_in`), is redacted, or is a shared-run
-    /// cell (multi-line inputs already lay out by paragraph with greedy wrapping); a text flight
-    /// landing on a `by_line` node is dropped so the text appears in place without flying.
+    /// Works on both wrapped and unwrapped (`El::nowrap`) multi-line text. Silently falls back to a
+    /// single layout when the text is truncated or line-clamped, is live (`El::live` /
+    /// `El::advance_in`), is redacted, is multi-column, is a single-line input, or is a shared-run
+    /// cell (multi-line inputs already lay out by paragraph); a text flight landing on a `by_line`
+    /// node is dropped so the text appears in place without flying.
     pub fn by_line(mut self) -> El {
         if let Some(t) = self.text.as_mut() {
             t.by_line = true;
@@ -53,13 +54,13 @@ impl El {
         let paragraphs = paragraphs(&t.content);
         // A paragraph with no strong character reads the way the one before it does, and the
         // first ones the way the element does (None here, as it isn't flattened yet).
-        let dirs: Vec<Option<Direction>> = paragraphs
-            .iter()
-            .scan(None, |last, &(a, b)| {
-                *last = Direction::of(&t.content[a..b]).or(*last);
-                Some(*last)
-            })
-            .collect();
+        let mut dirs: Vec<(Option<Direction>, bool)> = Vec::with_capacity(paragraphs.len());
+        let mut last_dir = None;
+        for &(a, b) in &paragraphs {
+            let own = Direction::of(&t.content[a..b]);
+            last_dir = own.or(last_dir);
+            dirs.push((last_dir, own.is_none()));
+        }
         let projection_crosses_paragraph = t.cold.get().is_some_and(|c| {
             let inside_one = |s: u32, e: u32| {
                 let (s, e) = (s as usize, e as usize);
@@ -70,7 +71,7 @@ impl El {
                 || c.a11y_replacements.iter().any(|(s, e, _)| !inside_one(*s, *e))
         });
         let whole = t.redacted || t.cold.live.is_some() || t.cold.advance_in.is_some() || !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.truncate || t.truncate_fade || t.max_lines > 0 || projection_crosses_paragraph;
-        if whole || dirs.iter().all(|&d| d == dirs[0]) {
+        if whole || dirs.iter().all(|&(d, _)| d == dirs[0].0) {
             return self;
         }
         let Some(t) = self.text.take() else { return self };
@@ -83,10 +84,14 @@ impl El {
         let focus_disabled = self.cold.focus.disabled;
         let focus_opt_out = self.cold.focus.opt_out;
         let last = paragraphs.len() - 1;
-        let pieces: Vec<El> = paragraphs.iter().enumerate().map(|(k, &range)| {
-            let mut e = text(String::new()).key(format!("p{k}"));
+        use std::fmt::Write as _;
+        let mut pieces: Vec<El> = Vec::with_capacity(paragraphs.len() + self.children.len());
+        for (k, &range) in paragraphs.iter().enumerate() {
+            let mut key = String::with_capacity(8);
+            write!(&mut key, "p{k}").ok();
+            let mut e = text(String::new()).key(key);
             // A line of digits or punctuation under an Arabic one reads right to left with it.
-            if let Some(d) = dirs[k].filter(|_| Direction::of(&t.content[range.0..range.1]).is_none()) {
+            if let (Some(d), true) = dirs[k] {
                 e = e.dir(d);
             }
             let links = paragraph(&t, k, range, k == last, &mut e);
@@ -100,14 +105,14 @@ impl El {
             } else if links {
                 e.cold_mut().focus.enabled = true;
             }
-            e
-        }).collect();
+            pieces.push(e);
+        }
         // The links' Tab stops went with them.
         if !t.cold.links.is_empty() && let Some(c) = self.cold.get_mut_if_some() { c.focus.enabled = false; }
         if self.role == RoleTag::TEXT { self.role = RoleTag::GROUP; }
         self.style.set_flex_direction(FlexDirection::Column);
-        let kept = std::mem::take(&mut self.children);
-        self.children = pieces.into_iter().chain(kept).collect();
+        pieces.append(&mut self.children);
+        self.children = pieces;
         self
     }
 }
@@ -122,8 +127,8 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
         (s < e).then(|| (s - a32, e - a32))
     };
     let mut p = t.clone();
-    p.content = t.content[a..b].to_owned();
-    p.spans = t.spans.iter().filter_map(|s| clip(s.start, s.end).map(|(start, end)| crate::text::Span { start, end, ..s.clone() })).collect();
+    p.content = TextStr::from(&t.content[a..b]);
+    p.spans = t.spans.clip_range(a32, b32);
     // A plain text's paragraphs share its empty cold fields.
     if !t.cold.is_empty() {
         let cold = &mut *p.cold;

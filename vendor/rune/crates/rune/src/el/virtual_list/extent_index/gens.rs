@@ -146,12 +146,11 @@ impl LeafGens {
         if self_len == 0 {
             *self = match other {
                 Self::Uniform(g) => Self::Uniform(g),
-                Self::Mixed(v) => {
-                    let mut out = Self::Mixed(if skip_first {
-                        v.into_iter().skip(1).collect()
-                    } else {
-                        v
-                    });
+                Self::Mixed(mut v) => {
+                    if skip_first && !v.is_empty() {
+                        v.drain(..1);
+                    }
+                    let mut out = Self::Mixed(v);
                     out.collapse();
                     out
                 }
@@ -179,12 +178,11 @@ impl LeafGens {
         }
     }
 
-    #[cfg(test)]
     #[inline]
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
             Self::Uniform(_) => 0,
-            Self::Mixed(v) => v.capacity() * std::mem::size_of::<u32>(),
+            Self::Mixed(v) => v.capacity().saturating_mul(std::mem::size_of::<u32>()),
         }
     }
 }

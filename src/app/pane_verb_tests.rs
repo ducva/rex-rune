@@ -687,9 +687,11 @@ impl Camera {
 
     /// Writes the picture, and returns its RGBA rows for a test to measure.
     pub(super) fn snap(&mut self, rt: &mut Runtime<Workspace>, name: &str) -> Vec<u8> {
+        let (width, height) = rt.viewport();
+        let scale = rt.env().scale;
         let (w, h) = (
-            (rt.viewport.0 * rt.env.scale).round() as u32,
-            (rt.viewport.1 * rt.env.scale).round() as u32,
+            (width * scale).round() as u32,
+            (height * scale).round() as u32,
         );
         let (device, queue) = (&self.gpu.device, &self.gpu.queue);
         self.painter.upload_images(device, queue, &mut rt.images);

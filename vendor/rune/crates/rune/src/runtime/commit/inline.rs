@@ -163,6 +163,18 @@ fn nth_direct_child(nodes: &[Node], parent_idx: usize, ord: usize) -> Option<(us
     None
 }
 
+/// Collects every node index using `trailing_on_last_line` directly into the result buffer
+/// (zero-alloc when empty), avoiding a separate temporary parent-index `Vec`.
+fn collect_trailing_parents(nodes: &[Node]) -> Vec<(usize, [f32; 2])> {
+    let mut sizes = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some()) {
+            sizes.push((i, [0.0, 0.0]));
+        }
+    }
+    sizes
+}
+
 /// Measures every [`El::trailing_on_last_line`](crate::El::trailing_on_last_line) child once at
 /// its intrinsic size before the main Taffy pass so text leaves can decide fit and exact height on
 /// frame 1 without a second text shaping pass. Returns `(parent_idx, [w, h])` sorted ascending
@@ -170,23 +182,18 @@ fn nth_direct_child(nodes: &[Node], parent_idx: usize, ord: usize) -> Option<(us
 pub(in crate::runtime) fn measure_trailing_children(
     taffy: &mut LayoutEngine,
     nodes: &[Node],
+    tables: &types::NodeTables,
     text: &mut TextSystem,
     scale: f32,
 ) -> Vec<(usize, [f32; 2])> {
-    let mut parents = Vec::new();
-    for (i, n) in nodes.iter().enumerate() {
-        if n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some()) {
-            parents.push(i);
-        }
+    let mut sizes = collect_trailing_parents(nodes);
+    if sizes.is_empty() {
+        return sizes;
     }
-    if parents.is_empty() {
-        return Vec::new();
-    }
-    let mut sizes = vec![(0usize, [0.0f32; 2]); parents.len()];
     // Measure post-order so nested trailing children are solved first; filling from the back keeps
     // `&sizes[k + 1..]` strictly ascending by node index.
-    for k in (0..parents.len()).rev() {
-        let parent_idx = parents[k];
+    for k in (0..sizes.len()).rev() {
+        let parent_idx = sizes[k].0;
         let trailing = nodes[parent_idx].text_spec().unwrap().cold.trailing_last_line.unwrap();
         let sz = if let Some((child_idx, _)) = nth_direct_child(nodes, parent_idx, trailing.child as usize) {
             let room = Size {
@@ -198,6 +205,7 @@ pub(in crate::runtime) fn measure_trailing_children(
                 nodes[child_idx].taffy,
                 room,
                 nodes,
+                tables,
                 text,
                 scale,
                 &sizes[k + 1..],
@@ -207,7 +215,7 @@ pub(in crate::runtime) fn measure_trailing_children(
         } else {
             [0.0, 0.0]
         };
-        sizes[k] = (parent_idx, sz);
+        sizes[k].1 = sz;
     }
     sizes
 }
@@ -216,32 +224,54 @@ pub(in crate::runtime) fn measure_trailing_children(
 pub(in crate::runtime) fn measure_trailing_children_mut(
     taffy: &mut LayoutEngine,
     nodes: &mut [Node],
+    tables: &types::NodeTables,
     text: &mut TextSystem,
     scale: f32,
 ) -> Vec<(usize, [f32; 2])> {
-    let mut parents = Vec::new();
-    for (i, n) in nodes.iter().enumerate() {
-        if n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some()) {
-            parents.push(i);
-        }
+    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, None)
+}
+
+/// Like [`measure_trailing_children_mut`], recording released leaves for in-place `live_size`.
+pub(in crate::runtime) fn measure_trailing_children_recording(
+    taffy: &mut LayoutEngine,
+    nodes: &mut [Node],
+    tables: &types::NodeTables,
+    text: &mut TextSystem,
+    scale: f32,
+    released: &mut super::text_layout::ReleasedTextMap,
+) -> Vec<(usize, [f32; 2])> {
+    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, Some(released))
+}
+
+fn measure_trailing_children_mut_inner(
+    taffy: &mut LayoutEngine,
+    nodes: &mut [Node],
+    tables: &types::NodeTables,
+    text: &mut TextSystem,
+    scale: f32,
+    mut released: Option<&mut super::text_layout::ReleasedTextMap>,
+) -> Vec<(usize, [f32; 2])> {
+    let mut sizes = collect_trailing_parents(nodes);
+    if sizes.is_empty() {
+        return sizes;
     }
-    if parents.is_empty() {
-        return Vec::new();
-    }
-    let mut sizes = vec![(0usize, [0.0f32; 2]); parents.len()];
-    for k in (0..parents.len()).rev() {
-        let parent_idx = parents[k];
+    for k in (0..sizes.len()).rev() {
+        let parent_idx = sizes[k].0;
         let trailing = nodes[parent_idx].text_spec().unwrap().cold.trailing_last_line.unwrap();
         let sz = if let Some((child_idx, _)) = nth_direct_child(nodes, parent_idx, trailing.child as usize) {
             let room = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
             let child_taffy = nodes[child_idx].taffy;
-            super::text_layout::compute_layout_with_trailing_mut(taffy, child_taffy, room, nodes, text, scale, &sizes[k + 1..]);
+            if let Some(released) = released.as_deref_mut() {
+                super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &sizes[k + 1..], released);
+            } else {
+                super::text_layout::compute_layout_with_trailing_mut(taffy, child_taffy, room, nodes, tables, text, scale, &sizes[k + 1..]);
+            }
             let l = taffy.box_layout(child_taffy);
             [l.w.max(0.0), l.h.max(0.0)]
         } else {
             [0.0, 0.0]
         };
-        sizes[k] = (parent_idx, sz);
+        sizes[k].1 = sz;
     }
     sizes
 }
@@ -271,8 +301,37 @@ pub(in crate::runtime) fn place_inline_children(
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
     nodes: &mut [Node],
+    tables: &mut types::NodeTables,
     parent_idx: usize,
     scale: f32,
+) {
+    place_inline_children_inner(taffy, text, nodes, tables, parent_idx, scale, None);
+}
+
+/// Like [`place_inline_children`], preserving prior layout identity on released child leaves
+/// during in-place `live_size` and `live_text_reflow` passes.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn place_inline_children_recording(
+    taffy: &mut LayoutEngine,
+    text: &mut TextSystem,
+    nodes: &mut [Node],
+    tables: &mut types::NodeTables,
+    parent_idx: usize,
+    scale: f32,
+    released: &mut super::text_layout::ReleasedTextMap,
+) {
+    place_inline_children_inner(taffy, text, nodes, tables, parent_idx, scale, Some(released));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_inline_children_inner(
+    taffy: &mut LayoutEngine,
+    text: &mut TextSystem,
+    nodes: &mut [Node],
+    tables: &mut types::NodeTables,
+    parent_idx: usize,
+    scale: f32,
+    mut released: Option<&mut super::text_layout::ReleasedTextMap>,
 ) {
     let Some(spec) = nodes[parent_idx].text_spec() else { return };
     let has_inline = !spec.cold.inline_boxes.is_empty();
@@ -282,7 +341,7 @@ pub(in crate::runtime) fn place_inline_children(
         return;
     }
     if has_widgets {
-        place_line_widgets(taffy, text, nodes, parent_idx, scale);
+        place_line_widgets(taffy, text, nodes, tables, parent_idx, scale, released);
         return;
     }
     let Some(laid) = nodes[parent_idx].text_layout().cloned() else {
@@ -292,10 +351,11 @@ pub(in crate::runtime) fn place_inline_children(
         return;
     };
     let flow = laid.view();
-    let x0 = nodes[parent_idx].inset[0];
-    let x1 = (nodes[parent_idx].local.w - nodes[parent_idx].inset[2]).max(x0);
-    let y0 = nodes[parent_idx].inset[1];
-    let y1 = (nodes[parent_idx].local.h - nodes[parent_idx].inset[3]).max(y0);
+    let pins = tables.node_inset(&nodes[parent_idx]);
+    let x0 = pins[0];
+    let x1 = (nodes[parent_idx].local.w - pins[2]).max(x0);
+    let y0 = pins[1];
+    let y1 = (nodes[parent_idx].local.h - pins[3]).max(y0);
     let ox = text_x(spec, x0, x1, text_width(flow.full_width()) / scale, flow.flow());
     let oy = text_y(spec, y0, y1, text_height(spec, flow, scale) / scale);
     let parent_target = [nodes[parent_idx].target[0], nodes[parent_idx].target[1]];
@@ -367,14 +427,18 @@ pub(in crate::runtime) fn place_inline_children(
                 width: AvailableSpace::Definite(container_w),
                 height: AvailableSpace::MaxContent,
             };
-            super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, text, scale);
+            if let Some(released) = released.as_deref_mut() {
+                super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &[], released);
+            } else {
+                super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale);
+            }
             l = taffy.box_layout(child_taffy);
         }
         let cw = l.w.max(0.0);
         let ch = l.h.max(0.0);
         let spec = nodes[parent_idx].text_spec().unwrap();
         let content = nodes[parent_idx].elided.is_none().then_some(spec.display_str(nodes[parent_idx].input.as_deref()));
-        let tp = trailing_layout(&layout, spec, nodes[parent_idx].flow, content, tr.gap, cw, ch, Some(container_w), scale);
+        let tp = trailing_layout(&layout, spec, nodes[parent_idx].flow(), content, tr.gap, cw, ch, Some(container_w), scale);
         let cy = if tp.on_last_line { oy + tp.y } else { y0 + tp.y };
         placed[tr.child as usize] = Some([x0 + tp.x, cy, cw, ch]);
     }
@@ -391,14 +455,18 @@ pub(in crate::runtime) fn place_inline_children(
             height: AvailableSpace::Definite(h.max(0.0)),
         };
         let child_taffy = nodes[child_idx].taffy;
-        super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, text, scale);
+        if let Some(released) = released.as_deref_mut() {
+            super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &[], released);
+        } else {
+            super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale);
+        }
     }
 
     // Write `local`, `target`, and `inset` for each child subtree (or zero if elided).
     for (&(child_idx, sub_end), rect) in direct.iter().zip(&placed) {
         if let Some([cx, cy, cw, ch]) = *rect {
             let mut l = taffy.box_layout(nodes[child_idx].taffy);
-            if nodes[child_idx].flow == Flow::Rtl {
+            if nodes[child_idx].flow() == Flow::Rtl {
                 l.inset.swap(0, 2);
             }
             let w = if l.w > 0.0 || cw == 0.0 { l.w } else { cw };
@@ -407,14 +475,14 @@ pub(in crate::runtime) fn place_inline_children(
             let ty = parent_target[1] + cy;
             nodes[child_idx].local = MRect::new(cx, cy, w, h);
             nodes[child_idx].target = [tx, ty, tx + w, ty + h];
-            nodes[child_idx].inset = l.inset;
+            tables.set_node_inset(&mut nodes[child_idx], l.inset);
 
             for d in child_idx + 1..sub_end {
                 let mut dl = taffy.box_layout(nodes[d].taffy);
-                if let Some(p) = nodes[d].parent().filter(|&p| nodes[p].flow == Flow::Rtl && nodes[d].pin() == Pin::Flowing) {
+                if let Some(p) = nodes[d].parent().filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[d].pin() == Pin::Flowing) {
                     dl.x = nodes[p].local.w - dl.x - dl.w;
                 }
-                if nodes[d].flow == Flow::Rtl {
+                if nodes[d].flow() == Flow::Rtl {
                     dl.inset.swap(0, 2);
                 }
                 nodes[d].local = MRect::new(dl.x, dl.y, dl.w, dl.h);
@@ -422,34 +490,38 @@ pub(in crate::runtime) fn place_inline_children(
                 let dx = px + dl.x;
                 let dy = py + dl.y;
                 nodes[d].target = [dx, dy, dx + dl.w, dy + dl.h];
-                nodes[d].inset = dl.inset;
+                tables.set_node_inset(&mut nodes[d], dl.inset);
             }
         } else {
             for n in &mut nodes[child_idx..sub_end] {
                 n.local = MRect::ZERO;
                 n.target = [0.0; 4];
-                n.inset = [0.0; 4];
+                n.clear_inset();
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_line_widgets(
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
     nodes: &mut [Node],
+    tables: &mut types::NodeTables,
     parent_idx: usize,
     scale: f32,
+    mut released: Option<&mut super::text_layout::ReleasedTextMap>,
 ) {
     let Some(spec) = nodes[parent_idx].text_spec() else { return };
     let Some(crate::text::TextLayout::Paragraphs(pl)) = nodes[parent_idx].text_layout() else {
         return;
     };
     let pl = pl.clone();
-    let x0 = nodes[parent_idx].inset[0];
-    let x1 = (nodes[parent_idx].local.w - nodes[parent_idx].inset[2]).max(x0);
-    let y0 = nodes[parent_idx].inset[1];
-    let y1 = (nodes[parent_idx].local.h - nodes[parent_idx].inset[3]).max(y0);
+    let pins = tables.node_inset(&nodes[parent_idx]);
+    let x0 = pins[0];
+    let x1 = (nodes[parent_idx].local.w - pins[2]).max(x0);
+    let y0 = pins[1];
+    let y1 = (nodes[parent_idx].local.h - pins[3]).max(y0);
     let content_w = (x1 - x0).max(0.0);
     let oy = text_y(spec, y0, y1, text_height(spec, TextFlow::Paragraphs(&pl), scale) / scale);
     let parent_target = [nodes[parent_idx].target[0], nodes[parent_idx].target[1]];
@@ -486,13 +558,17 @@ fn place_line_widgets(
             height: AvailableSpace::Definite(h.max(0.0)),
         };
         let child_taffy = nodes[child_idx].taffy;
-        super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, text, scale);
+        if let Some(released) = released.as_deref_mut() {
+            super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &[], released);
+        } else {
+            super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale);
+        }
     }
 
     for (&(child_idx, sub_end), rect) in direct.iter().zip(&placed) {
         if let Some([cx, cy, cw, ch]) = *rect {
             let mut l = taffy.box_layout(nodes[child_idx].taffy);
-            if nodes[child_idx].flow == Flow::Rtl {
+            if nodes[child_idx].flow() == Flow::Rtl {
                 l.inset.swap(0, 2);
             }
             let w = if l.w > 0.0 || cw == 0.0 { l.w } else { cw };
@@ -501,14 +577,14 @@ fn place_line_widgets(
             let ty = parent_target[1] + cy;
             nodes[child_idx].local = MRect::new(cx, cy, w, h);
             nodes[child_idx].target = [tx, ty, tx + w, ty + h];
-            nodes[child_idx].inset = l.inset;
+            tables.set_node_inset(&mut nodes[child_idx], l.inset);
 
             for d in child_idx + 1..sub_end {
                 let mut dl = taffy.box_layout(nodes[d].taffy);
-                if let Some(p) = nodes[d].parent().filter(|&p| nodes[p].flow == Flow::Rtl && nodes[d].pin() == Pin::Flowing) {
+                if let Some(p) = nodes[d].parent().filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[d].pin() == Pin::Flowing) {
                     dl.x = nodes[p].local.w - dl.x - dl.w;
                 }
-                if nodes[d].flow == Flow::Rtl {
+                if nodes[d].flow() == Flow::Rtl {
                     dl.inset.swap(0, 2);
                 }
                 nodes[d].local = MRect::new(dl.x, dl.y, dl.w, dl.h);
@@ -516,13 +592,13 @@ fn place_line_widgets(
                 let dx = px + dl.x;
                 let dy = py + dl.y;
                 nodes[d].target = [dx, dy, dx + dl.w, dy + dl.h];
-                nodes[d].inset = dl.inset;
+                tables.set_node_inset(&mut nodes[d], dl.inset);
             }
         } else {
             for n in &mut nodes[child_idx..sub_end] {
                 n.local = MRect::ZERO;
                 n.target = [0.0; 4];
-                n.inset = [0.0; 4];
+                n.clear_inset();
             }
         }
     }
@@ -535,21 +611,23 @@ pub(in crate::runtime) fn place_inline_children_live(
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
     nodes: &mut [Node],
+    tables: &mut types::NodeTables,
     scene: &mut Scene,
     parent_idx: usize,
     scale: f32,
 ) {
-    place_inline_children(taffy, text, nodes, parent_idx, scale);
+    place_inline_children(taffy, text, nodes, tables, parent_idx, scale);
     let mut sub_end = parent_idx + 1;
     while sub_end < nodes.len() && nodes[sub_end].parent().is_some_and(|p| p >= parent_idx) {
         sub_end += 1;
     }
     for d in parent_idx + 1..sub_end {
         if nodes[d].text().is_some() && (nodes[d].local.w > 0.0 || nodes[d].local.h > 0.0) {
-            let w = (taffy.box_layout(nodes[d].taffy).w - nodes[d].inset[0] - nodes[d].inset[2]).max(0.0);
-            super::relayout::lay_out_text(text, &mut nodes[d], w, scale);
+            let ins = tables.node_inset(&nodes[d]);
+            let w = (taffy.box_layout(nodes[d].taffy).w - ins[0] - ins[2]).max(0.0);
+            super::relayout::lay_out_text(text, &mut nodes[d], tables, w, scale);
             if nodes[d].text().is_some_and(|t| !t.cold.inline_boxes.is_empty()) {
-                place_inline_children(taffy, text, nodes, d, scale);
+                place_inline_children(taffy, text, nodes, tables, d, scale);
             }
         }
         if scene.contains(nodes[d].id) {

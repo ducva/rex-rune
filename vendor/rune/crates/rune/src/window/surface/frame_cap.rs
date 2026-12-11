@@ -11,6 +11,16 @@
 ))]
 use crate::time::Instant;
 
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+))]
 pub(crate) use rune_present::pacing::frame_cap::*;
 
 /// Applies `Redraw::step` and defers newly requested frames when `cap` holds the window back.
@@ -64,6 +74,11 @@ impl super::Win {
 
     pub(in crate::window) fn frame_cap_enabled(&self) -> bool {
         self.native.frame_cap.get().enabled()
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn frame_cap_would_defer(&self, now: Instant) -> bool {
+        self.native.frame_cap.get().next_allowed_at(now).is_some()
     }
 
     pub(in crate::window) fn frame_cap_deadline(&self, now: Instant) -> Option<Instant> {

@@ -31,7 +31,7 @@ fn shift_tab<S: 'static>(rt: &mut Runtime<S>) {
 
 #[test]
 fn size_and_cold_allocation_invariants_hold() {
-    assert_eq!(size_of::<El>(), 192, "El must remain 192 bytes (3 cache lines)");
+    assert_eq!(size_of::<El>(), 160, "El must remain 160 bytes");
     assert!(size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes, got {}", size_of::<Tx>());
 
     let plain = el().size(10.0, 10.0);
@@ -50,6 +50,7 @@ fn handle_clone_identity_equality_hash_and_support() {
     assert_ne!(a, b);
     assert_ne!(a.id(), b.id());
 
+    #[allow(clippy::mutable_key_type)]
     let mut set = HashSet::new();
     assert!(set.insert(a.clone()));
     assert!(!set.insert(a_clone));
