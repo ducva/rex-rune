@@ -410,6 +410,17 @@ pub struct Cell {
     /// The cell's OSC 8 hyperlink target.
     pub link: Option<Arc<str>>,
 }
+
+impl Cell {
+    /// Whether a style or link boundary separates this cell from the one before it.
+    pub fn breaks_ligature_after(&self, previous: &Self) -> bool {
+        self.fg != previous.fg
+            || self.bg != previous.bg
+            || self.style != previous.style
+            || self.link != previous.link
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub cols: u16,
@@ -564,8 +575,7 @@ impl Frame {
         lines.join("\n")
     }
 }
-/// One cell's contribution to a row's hash: everything the grid's drawing reads from
-/// it. This is the one definition, so [`Frame::row_hashes`] and the view agree.
+/// One cell's contribution to the plain row hash in [`Frame::row_hashes`].
 pub fn cell_hash(cell: &Cell, h: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     cell.text.hash(h);

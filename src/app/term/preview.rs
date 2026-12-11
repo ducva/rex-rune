@@ -125,6 +125,10 @@ pub fn sample(key: &str, sample: &Sample<'_>, m: &Metrics, colors: &TermColors) 
                     selected_on(y + 1),
                 )
             }),
+            cursor: sample
+                .cursor
+                .filter(|&((_, line), _)| m.ligatures && line == y)
+                .map(|((col, _), _)| col),
             ..Marks::default()
         };
         grid = grid.child(

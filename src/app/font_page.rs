@@ -17,7 +17,7 @@ use super::{
 };
 use rex_rune::settings::typography::{BoldItalic, SpacingUnit, Typography};
 use rune::{El, Tx, row, text};
-use rune_kit::IconButton;
+use rune_kit::{IconButton, Switch};
 
 /// A number with its sign, as an adjustment reads: `+20`, `0`, `−3` (a real minus sign).
 fn signed(value: i16) -> String {
@@ -44,6 +44,9 @@ pub fn summary(s: &Workspace) -> String {
             font.spacing_unit.suffix()
         ));
     }
+    if font.ligatures_effective() {
+        parts.push("Ligatures".to_owned());
+    }
     if font.bold_italic != BoldItalic::Both {
         parts.push(font.bold_italic.name().to_owned());
     }
@@ -62,6 +65,12 @@ pub fn summary(s: &Workspace) -> String {
 fn metrics_card(s: &Workspace, inks: &Inks) -> El {
     let font = &s.settings.terminal.font;
     let unit = font.spacing_unit;
+    let ligatures_available = font.ligatures_available();
+    let ligatures_help = if ligatures_available {
+        "Join character sequences in fonts that support them."
+    } else {
+        "Ligatures need character spacing set to 0."
+    };
     card([
         preview(
             s,
@@ -111,6 +120,20 @@ fn metrics_card(s: &Workspace, inks: &Inks) -> El {
                     font.set_spacing_unit(SpacingUnit::ALL[i.min(SpacingUnit::ALL.len() - 1)])
                 })
             },
+        ),
+        setting(
+            "Ligatures",
+            ligatures_help,
+            Switch::new(font.ligatures)
+                .label("Ligatures")
+                .hide_label()
+                .disabled(!ligatures_available)
+                .on_toggle(|s: &mut Workspace| {
+                    s.edit_typography(|font| font.ligatures = !font.ligatures)
+                })
+                .build(palette().kit())
+                .append_control_description(ligatures_help)
+                .key("ligatures"),
         ),
         select_row(
             "bold-italic",
@@ -254,10 +277,16 @@ impl Workspace {
     /// The cell and text style terminals are drawn with now: the font size, in
     /// points converted to logical pixels, and the typography settings.
     pub fn metrics(&self) -> Metrics {
-        term::metrics_for(
+        let mut metrics = term::metrics_for(
             self.settings.font_size * super::platform::fonts::PT_TO_PX,
             &self.settings.terminal.font,
-        )
+        );
+        metrics.ligatures = metrics.ligatures
+            && super::fonts::primary_covers_ascii(
+                self.terminal_family.or(self.stand_in_family),
+                metrics.style,
+            );
+        metrics
     }
 
     /// The cell changed (the font size, the line height or the character spacing): every

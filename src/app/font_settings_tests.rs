@@ -673,6 +673,7 @@ fn the_style_spacing_unit_and_bold_italic_choices_save_and_apply_at_once() {
             line_height: 0,
             spacing: -4,
             spacing_unit: SpacingUnit::Percent,
+            ligatures: false,
             bold_italic: BoldItalic::ItalicOnly,
         }
     );
@@ -917,6 +918,7 @@ fn advanced_controls_are_searchable_and_pickers_fit_the_minimum_window() {
             "char-spacing-larger",
         ),
         ("render bold", "Render bold and italic", "bold-italic"),
+        ("ligatures", "Ligatures", "ligatures"),
         ("fallback font", "Add a fallback font", "fallback-add"),
     ] {
         rt.update(|s, tx| {
@@ -1110,6 +1112,7 @@ fn the_font_settings_draw_their_picker_and_pages() {
             line_height: 20,
             spacing: 20,
             spacing_unit: SpacingUnit::Percent,
+            ligatures: false,
             bold_italic: BoldItalic::BoldOnly,
         };
     });
@@ -1187,6 +1190,109 @@ fn the_adjusted_grid_draws_wide_combining_selection_and_forced_cursor() {
         }
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
+}
+
+#[test]
+fn ligature_switch_saves_only_on_and_resumes_at_zero_spacing() {
+    let mut rt = settings_on(Place::AdvancedFont, |_| {});
+    let cell = rt.state.metrics().cell;
+    assert!(!rt.state.settings.terminal.font.ligatures);
+    assert!(!element(&rt, "ligatures").disabled);
+    tap(&mut rt, "ligatures");
+    assert!(rt.state.metrics().ligatures);
+    assert_eq!(rt.state.metrics().cell, cell);
+    tap(&mut rt, "char-spacing-larger");
+    assert!(element(&rt, "ligatures").disabled);
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| e.text.as_deref() == Some("Ligatures need character spacing set to 0."))
+            .count(),
+        1
+    );
+    assert!(!rt.state.metrics().ligatures);
+    tap(&mut rt, "ligatures");
+    assert!(
+        Settings::load(&rt.state.settings_path)
+            .unwrap()
+            .terminal
+            .font
+            .ligatures
+    );
+    tap(&mut rt, "char-spacing-smaller");
+    assert!(rt.state.metrics().ligatures);
+    assert!(!element(&rt, "ligatures").disabled);
+    assert_eq!(rt.state.metrics().cell, cell);
+    tap(&mut rt, "ligatures");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap();
+    assert!(!rt.state.settings.terminal.font.ligatures);
+    assert!(saved["terminal"]["font"].get("ligatures").is_none());
+}
+
+#[test]
+#[ignore = "real-font capture; run alone with JetBrains Mono and REX_TEST_SNAP_DIR"]
+fn ligatures_draw_in_the_pane_and_settings() {
+    let size = if std::env::var_os("REX_M26_MINIMUM").is_some() {
+        (640., 480.)
+    } else {
+        (1024., 700.)
+    };
+    let mut camera = Camera::new().expect("REX_TEST_SNAP_DIR");
+    let (mut ws, _host) = tabbed_workspace("single");
+    let (sender, _sent) = flume::unbounded();
+    framed_terminal(
+        &mut ws,
+        "block:a",
+        &sender,
+        "->   =>   !=   ===   www   <=>   |\r\n\
+         ->   =>   !=   ===   www   <=>   |\r\n\
+         \u{1b}[33m-\u{1b}[0m>   =>   !=   ===   www   <=>   |\r\n\
+         世界 ── \u{e0b0} ->  =>  !=  ===  <=>  |\u{1b}[2;2H"
+            .as_bytes(),
+    );
+    let fonts = crate::app::fonts::load("JetBrains Mono", &[]);
+    assert_eq!(fonts.terminal, Some("JetBrains Mono"));
+    ws.terminal_family = fonts.terminal;
+    let mut rt = Runtime::with_text(
+        ws,
+        view,
+        size,
+        Env::new(true, 1.),
+        rune::text::TextSystem::new(fonts.files, fonts.families),
+    );
+    rt.poll = Some(crate::app::poll);
+    settle(&mut rt);
+    let snap = |camera: &mut Camera, rt: &mut Runtime<Workspace>, state| {
+        camera.snap(rt, &format!("ligatures-{state}-{}x{}", size.0, size.1))
+    };
+    let off = snap(&mut camera, &mut rt, "off");
+    rt.update(|s, _| s.edit_typography(|f| f.ligatures = true));
+    settle(&mut rt);
+    let on = snap(&mut camera, &mut rt, "on");
+    assert!(on != off, "the actual terminal renderer shapes ligatures");
+    rt.update(|s, _| s.edit_typography(|f| f.ligatures = false));
+    settle(&mut rt);
+    assert!(
+        off == snap(&mut camera, &mut rt, "off"),
+        "plain pixels return"
+    );
+
+    rt.update(|s, tx| {
+        s.perform(Intent::Settings, tx);
+        s.open_advanced_fonts(tx);
+    });
+    settle(&mut rt);
+    tap(&mut rt, "ligatures");
+    assert!(!element(&rt, "ligatures").disabled);
+    rt.update(|_, tx| tx.scroll_center("ligatures"));
+    settle(&mut rt);
+    snap(&mut camera, &mut rt, "settings-available");
+    tap(&mut rt, "char-spacing-larger");
+    assert!(element(&rt, "ligatures").disabled);
+    rt.update(|_, tx| tx.scroll_center("ligatures"));
+    settle(&mut rt);
+    snap(&mut camera, &mut rt, "settings-unavailable");
 }
 
 #[test]
