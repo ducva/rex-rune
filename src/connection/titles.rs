@@ -78,6 +78,18 @@ fn is_shell(name: &str) -> bool {
     )
 }
 
+/// The whole of `cwd`, with `home` as `~`.
+pub fn home_relative(cwd: &str, home: Option<&str>) -> String {
+    let home = home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| !h.is_empty());
+    match home.and_then(|h| cwd.strip_prefix(h)) {
+        Some("") => "~".to_owned(),
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => cwd.to_owned(),
+    }
+}
+
 /// The most characters a title gives its directory. A tab is 240 pt at its widest, and a
 /// label cut at its end loses the folder the program is in, the part worth reading.
 const DIRECTORY_ROOM: usize = 24;
@@ -85,14 +97,7 @@ const DIRECTORY_ROOM: usize = 24;
 /// A directory as a title shows it: `home` as `~`, and of a long path only as many of its
 /// last folders as fit, after `…/`.
 pub fn directory(cwd: &str, home: Option<&str>) -> String {
-    let home = home
-        .map(|h| h.trim_end_matches('/'))
-        .filter(|h| !h.is_empty());
-    let dir = match home.and_then(|h| cwd.strip_prefix(h)) {
-        Some("") => "~".to_owned(),
-        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
-        _ => cwd.to_owned(),
-    };
+    let dir = home_relative(cwd, home);
     if dir.chars().count() <= DIRECTORY_ROOM {
         return dir;
     }
@@ -144,6 +149,18 @@ impl HostModel {
     pub fn directory_of(&self, block: &str) -> Option<String> {
         let place = self.places.get(block)?;
         Some(directory(place.cwd.as_deref()?, place.home.as_deref()))
+    }
+
+    /// The whole directory `block`'s foreground program is in: absolute, or with `home`
+    /// shown as `~` when `home_as_tilde`. None while the server hasn't said.
+    pub fn full_directory_of(&self, block: &str, home_as_tilde: bool) -> Option<String> {
+        let place = self.places.get(block)?;
+        let cwd = place.cwd.as_deref()?;
+        Some(if home_as_tilde {
+            home_relative(cwd, place.home.as_deref())
+        } else {
+            cwd.to_owned()
+        })
     }
 
     /// What `block` is called while it has no name of its own. With `generated` off that is
@@ -206,6 +223,24 @@ mod tests {
         let mut model = terminal("zsh", None, "/home/u");
         title(&mut model, "u@host:~", Some(1));
         assert_eq!(shown(&model, true).as_deref(), Some("zsh - ~"));
+    }
+
+    #[test]
+    fn a_full_directory_is_never_shortened() {
+        let deep = "/home/u/work/clients/acme/services/billing/src";
+        let model = terminal("zsh", None, deep);
+        assert_eq!(model.full_directory_of("b", false).as_deref(), Some(deep));
+        assert_eq!(
+            model.full_directory_of("b", true).as_deref(),
+            Some("~/work/clients/acme/services/billing/src")
+        );
+        assert_eq!(
+            model.directory_of("b").as_deref(),
+            Some("…/services/billing/src")
+        );
+        let home = terminal("zsh", None, "/home/u");
+        assert_eq!(home.full_directory_of("b", true).as_deref(), Some("~"));
+        assert_eq!(HostModel::default().full_directory_of("b", true), None);
     }
 
     #[test]
