@@ -195,6 +195,8 @@ pub struct Workspace {
     /// Last resize awaiting the one-second settle delay before saving preferences.
     pub resized: Option<std::time::Instant>,
     pub sidebar: rune_kit::PaneState,
+    pub files_sidebar: rune_kit::PaneState,
+    pub files: super::files_sidebar::FilesState,
     /// The resolved terminal family, or None when the requested one isn't installed.
     pub terminal_family: Option<&'static str>,
     /// The platform's monospaced family the grid uses instead when that is None
@@ -221,6 +223,7 @@ pub struct Workspace {
     pub tab_pos: rune::Live<[f32; 2]>,
     pub tab_fade: [rune::Live<f32>; 2],
     pub sidebar_fx: ScrollFx,
+    pub files_sidebar_fx: ScrollFx,
     pub switcher_fx: ScrollFx,
     /// The Settings page's scroll thumb.
     pub settings_fx: ScrollFx,
@@ -229,6 +232,7 @@ pub struct Workspace {
     /// The Shortcuts row that is taking a new key.
     pub recorder: Option<super::recorder::Recorder>,
     pub sidebar_drag_start: Option<f32>,
+    pub files_sidebar_drag_start: Option<f32>,
     scratch: TextEdit,
     next_host: u64,
     pub settings_section: SettingsSection,
@@ -358,6 +362,14 @@ impl Workspace {
         } else {
             sidebar.collapsed()
         };
+        let files_sidebar = rune_kit::PaneState::new(236.)
+            .range(200., 360.)
+            .with_width(settings.files_sidebar_width);
+        let files_sidebar = if settings.files_sidebar_open {
+            files_sidebar
+        } else {
+            files_sidebar.collapsed()
+        };
         // Another window may share the file: a host fallen back to or a rounded width is not
         // a choice to write over its. A host named at launch is.
         if explicit_endpoint.is_none() {
@@ -365,8 +377,16 @@ impl Workspace {
         }
         settings.sidebar_width = sidebar.width();
         settings.sidebar_open = sidebar.is_open();
+        settings.files_sidebar_width = files_sidebar.width();
+        settings.files_sidebar_open = files_sidebar.is_open();
         settings
-            .rebase(&["last_host", "sidebar_width", "sidebar_open"])
+            .rebase(&[
+                "last_host",
+                "sidebar_width",
+                "sidebar_open",
+                "files_sidebar_width",
+                "files_sidebar_open",
+            ])
             .ok();
         // A theme that can't be read leaves the setting alone: it applies again once its
         // file is back.
@@ -457,6 +477,8 @@ impl Workspace {
             viewport: [1440., 900.],
             resized: None,
             sidebar,
+            files_sidebar,
+            files: super::files_sidebar::FilesState::default(),
             terminal_family,
             stand_in_family: None,
             launch_font,
@@ -474,11 +496,13 @@ impl Workspace {
             tab_pos: rune::Live::new([0.; 2]),
             tab_fade: [rune::Live::new(0.4), rune::Live::new(1.)],
             sidebar_fx: ScrollFx::default(),
+            files_sidebar_fx: ScrollFx::default(),
             switcher_fx: ScrollFx::default(),
             settings_fx: ScrollFx::default(),
             shortcut_filter: TextEdit::new(""),
             recorder: None,
             sidebar_drag_start: None,
+            files_sidebar_drag_start: None,
             scratch: TextEdit::new(""),
             next_host: 0,
             settings_section: SettingsSection::default(),
@@ -1083,6 +1107,8 @@ impl Workspace {
         self.sync_tabs(index, tx);
         self.process_downloads(index, tx);
         self.process_directory(index);
+        self.process_files_directory(index);
+        self.sync_files_sidebar();
         self.apply_shared_writes(shared_writes, tx);
         let Some(index) = self.host_index(id) else {
             return;
@@ -1649,6 +1675,8 @@ impl Workspace {
             .map(|h| h.endpoint.clone());
         self.settings.sidebar_width = self.sidebar.width();
         self.settings.sidebar_open = self.sidebar.is_open();
+        self.settings.files_sidebar_width = self.files_sidebar.width();
+        self.settings.files_sidebar_open = self.files_sidebar.is_open();
         if let Err(error) = self.settings.save_merged(&self.settings_path) {
             self.notify(format!("Preferences not saved: {error:#}"));
         }
@@ -2362,6 +2390,8 @@ impl Workspace {
                 }
             }
             Intent::Sidebar => self.toggle_sidebar(),
+            Intent::FilesSidebar => self.toggle_files_sidebar(),
+            Intent::FileAction(action) => self.perform_file_action(action, tx),
             Intent::Settings => {
                 self.cancel_slot_drag();
                 self.exit_copy_mode();
@@ -3420,6 +3450,21 @@ impl Workspace {
                         Ok(()) => return,
                         Err(error) => Some(error),
                     }
+                } else if let Form::NewFolder(ref dir) = form {
+                    match self.create_local_folder(dir, &values[0]) {
+                        Ok(()) => None,
+                        Err(error) => Some(error),
+                    }
+                } else if let Form::NewFile(ref dir) = form {
+                    match self.create_local_file(dir, &values[0]) {
+                        Ok(()) => None,
+                        Err(error) => Some(error),
+                    }
+                } else if let Form::RenameFile(ref path) = form {
+                    match self.rename_local_entry(path, &values[0]) {
+                        Ok(()) => None,
+                        Err(error) => Some(error),
+                    }
                 } else if let Form::RenameWorkspace(_) = form {
                     values
                         .first()
@@ -3546,7 +3591,10 @@ impl Workspace {
                     }
                     Form::DownloadFolder => self.set_download_folder(&values[0]),
                     // Handled before the form closes.
-                    Form::MarkdownFile => {}
+                    Form::MarkdownFile
+                    | Form::NewFolder(_)
+                    | Form::NewFile(_)
+                    | Form::RenameFile(_) => {}
                     Form::SshAgentSocket => {
                         if let Ok(socket) = super::ssh_agent::validate_socket_form(&values[0]) {
                             self.select_ssh_agent(rex_rune::settings::ssh::SshAgent::Socket(
@@ -3678,6 +3726,14 @@ impl Workspace {
             PanelKind::DeleteWorkspace(id) => {
                 self.close_panel(tx);
                 self.remove_workspace(&id, tx);
+            }
+            PanelKind::DeleteFile {
+                path,
+                name,
+                directory,
+            } => {
+                self.close_panel(tx);
+                self.delete_local_entry(&path, &name, directory);
             }
             PanelKind::ResetShortcuts => {
                 let back = self.settings_back();

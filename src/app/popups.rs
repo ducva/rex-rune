@@ -248,6 +248,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             | PanelKind::Layer
             | PanelKind::Session
             | PanelKind::Host(_)
+            | PanelKind::FileMenu(_)
             | PanelKind::Window
             | PanelKind::Pinned(_)
             | PanelKind::WorkspaceSplitMenu
@@ -305,6 +306,8 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         (widest.ceil() + LIST_ROW_CHROME + LIST_LABEL_ROOM).clamp(220., max_width)
     } else if host_filter {
         260.
+    } else if matches!(panel.kind, PanelKind::FileMenu(_)) {
+        240.
     } else if pane || matches!(panel.kind, PanelKind::ShortcutMenu) {
         280.
     } else if sessions && s.multi_server_enabled() {
@@ -425,6 +428,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         PanelKind::Discover => "discover",
         PanelKind::Session => "session-menu",
         PanelKind::Host(_) => "host-menu",
+        PanelKind::FileMenu(_) => "file-menu",
         PanelKind::HostFilter => "host-filter",
         PanelKind::Window => "tab-menu",
         PanelKind::Pinned(_) => "pinned-tab-menu",

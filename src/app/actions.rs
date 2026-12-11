@@ -25,6 +25,7 @@ enum Handler {
     Settings,
     Shortcuts,
     Sidebar,
+    FilesSidebar,
     FullScreen,
     Close,
     UndoClose,
@@ -132,6 +133,7 @@ specs! {
     "client.settings" => Settings,
     super::recorder::EDIT => Shortcuts,
     "client.sidebar.toggle" => Sidebar,
+    "client.files_sidebar.toggle" => FilesSidebar,
     FULL_SCREEN => FullScreen,
     "client.close" => Close,
     SEARCH => Search,
@@ -368,6 +370,9 @@ impl Spec {
                 "Only the person at this computer can clear or reset terminals from here.",
             ),
             Toolbar => Remote::Never("Only the person at this computer can reveal the toolbar."),
+            FilesSidebar => Remote::Never(
+                "Only the person at this computer can open or close the files sidebar.",
+            ),
             FullScreen => {
                 Remote::Never("Only the person at this computer can make the window full screen.")
             }
@@ -514,6 +519,7 @@ impl Spec {
             Handler::Settings => "Settings",
             Handler::Shortcuts => "Change shortcuts",
             Handler::Sidebar => "Toggle sidebar",
+            Handler::FilesSidebar => "Toggle files sidebar",
             Handler::FullScreen => "Toggle full screen",
             Handler::Close => "Close pane or tab",
             Handler::Search => "Search terminal",
@@ -613,6 +619,7 @@ impl Spec {
             | Handler::PairDevice
             | Handler::StopServer
             | Handler::Sidebar
+            | Handler::FilesSidebar
             | Handler::FullScreen
             | Handler::ZoomIn
             | Handler::ZoomOut
@@ -890,6 +897,7 @@ pub fn run(s: &mut Workspace, name: &str, args: &Value, tx: &mut Tx) -> bool {
         Handler::Settings => s.perform(Intent::Settings, tx),
         Handler::Shortcuts => s.open_shortcuts(tx),
         Handler::Sidebar => s.perform(Intent::Sidebar, tx),
+        Handler::FilesSidebar => s.perform(Intent::FilesSidebar, tx),
         Handler::PaneHeaders => s.toggle_pane_headers(),
         Handler::Toolbar => s.toggle_toolbar(),
         Handler::FullScreen => tx.toggle_full_screen(),

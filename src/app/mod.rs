@@ -16,6 +16,7 @@ mod downloads;
 mod downloads_view;
 mod drag;
 pub mod exit;
+mod files_sidebar;
 mod find;
 mod floating;
 mod floating_drag;
@@ -153,6 +154,11 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     }
     // Device pixels per point, so terminal box drawing lands on whole pixels.
     body = body.child(panes::area(s, cx.env().scale * scale));
+    if s.files_sidebar.is_open() {
+        body = body
+            .child(files_sidebar::edge(s))
+            .child(files_sidebar::sidebar(s, cx).pt(toolbar_reveal::top_margin(s)));
+    }
     let mut root = el()
         .key("root")
         .absolute(0., 0.)
@@ -349,6 +355,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     let prompts_changed = s.poll_prompts(now, tx);
     let focus_history_changed = s.poll_focus_history(now, tx);
     let toolbar_changed = toolbar_reveal::poll(s, clock);
+    let files_changed = s.sync_files_sidebar();
     let mut changed = s.poll_navigation(now, tx)
         || remote_changed
         || updates_changed
@@ -356,6 +363,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || prompts_changed
         || focus_history_changed
         || toolbar_changed
+        || files_changed
         || activity_changed
         || terminals_changed
         || server_changed

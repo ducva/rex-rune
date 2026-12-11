@@ -665,6 +665,8 @@ pub struct HostModel {
     pub session_close_checks: Vec<session_close::Reply>,
     /// Most recent read-only directory reply; only its browser/request may consume it.
     pub directory: Option<Arc<directory::Reply>>,
+    /// Most recent read-only directory reply for the right-side Files sidebar.
+    pub files_directory: Option<Arc<directory::Reply>>,
     pub views: HashMap<String, session::ViewResponse>,
     /// Sessions this control connection has attached (`session.bootstrap` or
     /// `session.attach`), as the worker tracks them. A cached view alone does not mean
@@ -1262,6 +1264,8 @@ pub enum HostCommand {
     /// transfer appears in `HostModel::downloads` under the request's id.
     Download(Box<downloads::Request>),
     ListDir(Box<directory::Request>),
+    /// Read-only directory listing for the right-side Files sidebar.
+    ListFiles(Box<directory::Request>),
     /// Start the stream of a download that is `AwaitingConfirmation`.
     DownloadConfirm(u64),
     /// Stop a download at any point; its partial file is deleted.
@@ -3016,6 +3020,7 @@ async fn run_host(
     let mut server_reads = server_info::Reader::default();
     let mut hosts_reads = hosts::Reader::default();
     let mut directory_reads = directory::Reader::default();
+    let mut files_reads = directory::Reader::for_files_sidebar();
     let mut view_fetches = view_fetch::Reader::default();
     // An ssh:// host is reached through a forward of its Rex socket; every attempt opens a
     // fresh one, and its end is a disconnect like any other.
@@ -3225,6 +3230,7 @@ async fn run_host(
             hosts_reads.start(&mut control).await?;
             // The last connection's listing can no longer be answered.
             directory_reads.abandon(shared, directory::Failure::Disconnected);
+            files_reads.abandon(shared, directory::Failure::Disconnected);
             retry = 0;
             prefetch.reset();
             view_fetches.reset();
@@ -3443,6 +3449,7 @@ async fn run_host(
                     }
                     reply = hosts_reads.finished(), if !exclusive && hosts_reads.in_flight() => hosts::record(shared, reply),
                     _ = directory_reads.finished(shared), if !exclusive && directory_reads.in_flight() => {}
+                    _ = files_reads.finished(shared), if !exclusive && files_reads.in_flight() => {}
                     _ = session_close_checks.finished(shared), if session_close_checks.in_flight() => {}
                     fetched = view_fetches.finished(), if !exclusive && view_fetches.in_flight() => {
                         match fetched {
@@ -3900,6 +3907,10 @@ async fn run_host(
                             directory_reads.start(&mut control, shared, *request).await?;
                             continue;
                         }
+                        if let HostCommand::ListFiles(request) = command {
+                            files_reads.start(&mut control, shared, *request).await?;
+                            continue;
+                        }
                         if let HostCommand::CheckEmptySession { epoch, session, deadline } = command {
                             session_close_checks.start(&mut control, shared, epoch, session, deadline).await?;
                             continue;
@@ -4131,6 +4142,9 @@ async fn run_host(
                 }
                 HostCommand::ListDir(request) => {
                     directory::finish(shared, &request, Err(directory::Failure::Disconnected))
+                }
+                HostCommand::ListFiles(request) => {
+                    directory::finish_files(shared, &request, Err(directory::Failure::Disconnected))
                 }
                 HostCommand::Download(request) => {
                     downloads::refuse(shared, *request, crate::download::Failure::Disconnected)
@@ -5216,6 +5230,7 @@ async fn handle_command(
             }
         }
         HostCommand::ListDir(_)
+        | HostCommand::ListFiles(_)
         | HostCommand::CheckEmptySession { .. }
         | HostCommand::Visibility(_)
         | HostCommand::VisibleWindows(_)

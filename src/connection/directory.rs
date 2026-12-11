@@ -50,29 +50,63 @@ pub struct Reply {
     pub result: Result<ListDirResponse, Failure>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Target {
+    #[default]
+    Browser,
+    FilesSidebar,
+}
+
 pub(super) fn finish(shared: &Shared, request: &Request, result: Result<ListDirResponse, Failure>) {
+    finish_into(shared, Target::Browser, request, result);
+}
+
+pub(super) fn finish_files(
+    shared: &Shared,
+    request: &Request,
+    result: Result<ListDirResponse, Failure>,
+) {
+    finish_into(shared, Target::FilesSidebar, request, result);
+}
+
+fn finish_into(
+    shared: &Shared,
+    target: Target,
+    request: &Request,
+    result: Result<ListDirResponse, Failure>,
+) {
     if request.open.strong_count() == 0 {
         return;
     }
-    shared.update(|m| {
-        m.directory = Some(Arc::new(Reply {
-            id: request.id,
-            epoch: request.epoch,
-            result,
-        }));
+    let reply = Arc::new(Reply {
+        id: request.id,
+        epoch: request.epoch,
+        result,
+    });
+    shared.update(|m| match target {
+        Target::Browser => m.directory = Some(reply),
+        Target::FilesSidebar => m.files_directory = Some(reply),
     });
 }
 
 /// Room for a request's type, id and method around its payload.
 const ENVELOPE: usize = 256;
 
-/// A host's listing in flight, at most one: a browser asks for one at a time.
+/// A host's listing in flight, at most one per target: a browser or sidebar asks for one at a time.
 #[derive(Default)]
 pub(super) struct Reader {
+    target: Target,
     read: Option<(Request, oneshot::Receiver<String>)>,
 }
 
 impl Reader {
+    pub fn for_files_sidebar() -> Self {
+        Self {
+            target: Target::FilesSidebar,
+            read: None,
+        }
+    }
+
     /// Send the request without waiting for its answer. Only a failed send is an error.
     pub async fn start(
         &mut self,
@@ -85,11 +119,11 @@ impl Reader {
         }
         let epoch = shared.model.lock().expect("host model").connection_epoch;
         if epoch != request.epoch {
-            finish(shared, &request, Err(Failure::Disconnected));
+            finish_into(shared, self.target, &request, Err(Failure::Disconnected));
             return Ok(());
         }
         if request.deadline <= Instant::now() {
-            finish(shared, &request, Err(Failure::Timeout));
+            finish_into(shared, self.target, &request, Err(Failure::Timeout));
             return Ok(());
         }
         // A new browser's first read can arrive while a closed one's is still out.
@@ -99,7 +133,7 @@ impl Reader {
         // connection on a message over its limit: that must fail this listing only.
         let size = serde_json::to_vec(&payload).map_or(usize::MAX, |bytes| bytes.len());
         if size.saturating_add(ENVELOPE) > control.welcome().limits.max_message_bytes {
-            finish(shared, &request, Err(Failure::Request));
+            finish_into(shared, self.target, &request, Err(Failure::Request));
             return Ok(());
         }
         match control.transport().detach(ListDir::NAME, payload).await {
@@ -108,7 +142,7 @@ impl Reader {
                 Ok(())
             }
             Err(error) => {
-                finish(shared, &request, Err(Failure::Disconnected));
+                finish_into(shared, self.target, &request, Err(Failure::Disconnected));
                 Err(error)
             }
         }
@@ -132,7 +166,7 @@ impl Reader {
             Ok(Ok(text)) => parse(&text),
         };
         if let Some((request, _)) = self.read.take() {
-            finish(shared, &request, result);
+            finish_into(shared, self.target, &request, result);
         }
     }
 
@@ -140,7 +174,7 @@ impl Reader {
     /// one still comes, is dropped.
     pub fn abandon(&mut self, shared: &Shared, failure: Failure) {
         if let Some((request, _)) = self.read.take() {
-            finish(shared, &request, Err(failure));
+            finish_into(shared, self.target, &request, Err(failure));
         }
     }
 }

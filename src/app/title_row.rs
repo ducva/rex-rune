@@ -278,6 +278,13 @@ fn workspace_split(s: &Workspace) -> Option<El> {
 
 fn app_buttons(s: &Workspace, bar: El) -> El {
     bar.child(chrome_button(
+        "toggle-files-sidebar",
+        &SIDEBAR_RIGHT,
+        &s.shortcut_help("Toggle files sidebar", "client.files_sidebar.toggle"),
+        CONTROL,
+        |s, tx| s.perform(Intent::FilesSidebar, tx),
+    ))
+    .child(chrome_button(
         "commands",
         &COMMAND,
         &s.shortcut_help("Commands, sessions and tabs", "client.palette.toggle"),

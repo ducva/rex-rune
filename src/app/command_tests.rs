@@ -107,6 +107,7 @@ const IDS: &[&str] = &[
     "host.stop_server",
     "host.remove",
     "view.sidebar",
+    "view.files_sidebar",
     "view.tab_position",
     "view.tabs_by_state",
     "view.pane_density",

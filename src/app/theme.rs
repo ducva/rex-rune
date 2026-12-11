@@ -681,6 +681,36 @@ icon!(
     r#"rect x="3" y="4" width="14" height="12" rx="3""#,
     r#"path d="M8 4v12""#
 );
+icon!(
+    SIDEBAR_RIGHT,
+    "rex-sidebar-right",
+    r#"rect x="3" y="4" width="14" height="12" rx="3""#,
+    r#"path d="M12 4v12""#
+);
+icon!(
+    FILE,
+    "rex-file",
+    r#"path d="M5.5 3.5h6l3 3V16a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z""#,
+    r#"path d="M11.5 3.5v3h3""#
+);
+icon!(
+    ARROW_UP,
+    "rex-arrow-up",
+    r#"path d="M10 15V5""#,
+    r#"path d="m6 9 4-4 4 4""#
+);
+icon!(
+    REFRESH,
+    "rex-refresh",
+    r#"path d="M15.5 10a5.5 5.5 0 1 1-1.35-3.6""#,
+    r#"path d="M15.5 4.5v3h-3""#
+);
+icon!(
+    EYE,
+    "rex-eye",
+    r#"path d="M2.5 10s2.75-4.5 7.5-4.5 7.5 4.5 7.5 4.5-2.75 4.5-7.5 4.5S2.5 10 2.5 10Z""#,
+    r#"circle cx="10" cy="10" r="2""#
+);
 // The pane header's actions: a pane cut in two side by side, cut in two one over the other,
 // grown to its tab's corners, and brought back from them.
 icon!(
