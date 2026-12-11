@@ -1261,12 +1261,11 @@ fn escape_cancels_during_composition_and_invalid_references_never_offer_recordin
 /// renderer/atlas; the PNG has the exact 2× viewport dimensions.
 #[test]
 fn the_recorder_draws() {
-    use super::pane_verb_tests::framed_terminal;
+    use super::pane_verb_tests::{Camera, CaptureContent, framed_terminal};
     let Some(dir) = std::env::var_os("REX_TEST_SNAP_DIR") else {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    std::fs::create_dir_all(&dir).unwrap();
     let gpu = rune::render::Gpu::headless();
     for (size_name, size) in [("normal", (1024., 700.)), ("minimum", (640., 480.))] {
         let (mut ws, _host) = tabbed_workspace("split");
@@ -1282,27 +1281,13 @@ fn the_recorder_draws() {
             for _ in 0..90 {
                 rt.frame(1. / 60.);
             }
-            let (w, h) = ((size.0 * 2.) as u32, (size.1 * 2.) as u32);
-            painter.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-            painter.prepare(
-                &gpu.device,
-                &gpu.queue,
-                &mut rt.text.atlas,
-                &rt.instances,
-                (w, h),
-            );
-            let target = rune::render::Offscreen::new(&gpu.device, w, h);
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            painter.draw(&mut encoder, &target.view, rt.clear_color());
-            target.copy(&mut encoder);
-            gpu.queue.submit([encoder.finish()]);
-            rune::render::write_png(
+            Camera::capture(
+                &gpu,
+                &mut painter,
+                rt,
                 &dir.join(format!("recorder-{size_name}-{name}.png")),
-                w,
-                h,
-                &target.read(&gpu.device),
-            )
-            .unwrap();
+                CaptureContent::Drawn,
+            );
         };
         snap(&mut rt, "rest");
         reach(&mut rt, "shortcut-key:client.tab.previous_global:0");

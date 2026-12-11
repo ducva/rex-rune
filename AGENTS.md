@@ -21,6 +21,25 @@ cargo test --locked --manifest-path vendor/rune-accesskit-atspi-common/Cargo.tom
 
 Requirements are listed in the README (Rust 1.99+, Zig 0.17.x for `ghostty-vt`, Linux graphics and input libraries, macOS with the Xcode command-line tools, or Windows MSVC with Visual Studio C++ Build Tools). `Cargo.lock` is committed; keep `--locked` working. `.github/workflows/ci.yml` runs the Linux checks above, the `x86_64-linux` and `aarch64-linux` Nix flake checks (pushes to `master` also push the final `./result` outputs to the `rex-rune` Cachix cache, and `release.yml` pins `v*` releases there from an isolated `cachix` environment; the manual `cachix-pin.yml` backfills or recovers a published release's push and pin), a macOS build with tests, and Windows MSVC builds with the full unit and headless UI suite, no-UI VT/keymap integration tests, Clippy, `--version` and `--help` on every pull request. Native Windows UI and real server attachment have not been tested.
 
+Run `REX_TEST_SNAP_DIR` captures individually into a fresh directory. A single-colour
+frame fails before PNG writing and reports the actual adapter. NVIDIA GL under private
+Xvfb can produce this failure (#339). On Linux Rune tries Vulkan by default unless
+`RUNE_GPU_BACKEND=gl` (or `gles`) is set. To select a working Vulkan driver on a machine
+that falls back to GL, unset that override and point `VK_DRIVER_FILES` at its installed
+ICD manifest. For example, this NVIDIA Vulkan command captures and measures all four
+Nerd Symbols glyphs under a private Xvfb:
+
+```sh
+snap_dir=$(mktemp -d)
+xvfb-run -a env -u RUNE_GPU_BACKEND \
+  VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json REX_TEST_SNAP_DIR="$snap_dir" \
+  cargo test --locked --bin rex-rune nerd_symbols_draw -- --nocapture
+```
+
+`RUNE_PRESENT_MODE` only affects native window surfaces; it has no effect on these
+offscreen frames. Only a test deliberately capturing a solid frame may use
+`CaptureContent::UniformAllowed`.
+
 Some probes connect to the configured Rex server and create sessions there. Of the Python scripts in `scripts/`, `x11-smoke.py`, `rune-acceptance-x11.py` and `wayland-seat-smoke.py` require `REX_SERVER` to name a disposable server and exit without it; the rest start their own. Every script that launches the client honours `REX_BIN`. Run them only against a disposable server or socket you control, and check each script's requirements in its docstring. `floating-layers-private.py` proves the floating-layer lifecycle on its own server, Xvfb and two clients with real input, and keeps redacted receipts outside its removed run root; `floating-drag-private.py` proves pointer header drag-move, 8-way edge/corner resize, Escape cancellation without PTY leak, raise-on-grab, and quantitative two-client geometry convergence under the same isolated fixture contract. `rex-download-probe <unix endpoint> <work dir>` creates a session on the server it is given and downloads real files from it; it refuses the default per-user socket path. Scripts that select text by pointer pin `pane_padding` and `pane_header` (hidden, so a single pane's default header row does not move the grid) in their private `workspace.json` and compute positions from them (`grid_origin` in `rune-acceptance-x11.py`), so a changed default does not break them. Anything that exercises the UI against real input (`x11-smoke.py`, `rune-acceptance-x11.py`, `wayland-seat-smoke.py`) needs a built binary and the tools it names.
 
 ## CI runs on Jog

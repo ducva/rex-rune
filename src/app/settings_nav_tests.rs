@@ -720,11 +720,12 @@ fn settings_search_and_history_preserve_the_shortcuts_filter() {
 /// Run alone with REX_TEST_SNAP_DIR: real fonts are process-global.
 #[test]
 fn settings_navigation_draws_at_normal_and_minimum_size() {
+    use super::pane_verb_tests::{Camera, CaptureContent};
+
     let Some(dir) = std::env::var_os("REX_TEST_SNAP_DIR") else {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    std::fs::create_dir_all(&dir).unwrap();
     let gpu = rune::render::Gpu::headless();
     let (loaded, ready) = std::sync::mpsc::channel();
     let images = rune::ImageCache::new(std::sync::Arc::new(move || {
@@ -801,27 +802,13 @@ fn settings_navigation_draws_at_normal_and_minimum_size() {
             let close = rect(&rt, "close-settings");
             let title = rect(&rt, "settings-title");
             assert!(title[0] + title[2] <= close[0]);
-            let (w, h) = ((size.0 * 2.) as u32, (size.1 * 2.) as u32);
-            painter.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-            painter.prepare(
-                &gpu.device,
-                &gpu.queue,
-                &mut rt.text.atlas,
-                &rt.instances,
-                (w, h),
-            );
-            let target = rune::render::Offscreen::new(&gpu.device, w, h);
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            painter.draw(&mut encoder, &target.view, rt.clear_color());
-            target.copy(&mut encoder);
-            gpu.queue.submit([encoder.finish()]);
-            rune::render::write_png(
+            Camera::capture(
+                &gpu,
+                &mut painter,
+                &mut rt,
                 &dir.join(format!("m23-{name}-{capture}.png")),
-                w,
-                h,
-                &target.read(&gpu.device),
-            )
-            .unwrap();
+                CaptureContent::Drawn,
+            );
         }
         std::fs::remove_file(&rt.state.settings_path).ok();
     }

@@ -173,11 +173,12 @@ fn hidden_controls_leave_no_hits_and_downloads_stay_usable() {
 /// Real fonts and actual viewport-sized images. Run this test alone with REX_TEST_SNAP_DIR.
 #[test]
 fn toolbar_draws_at_normal_minimum_and_zoomed_sizes() {
+    use super::pane_verb_tests::{Camera, CaptureContent};
+
     let Some(dir) = std::env::var_os("REX_TEST_SNAP_DIR") else {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    std::fs::create_dir_all(&dir).unwrap();
     let gpu = rune::render::Gpu::headless();
     for (name, scale, size) in [
         ("normal", 1., (1024., 700.)),
@@ -244,27 +245,13 @@ fn toolbar_draws_at_normal_minimum_and_zoomed_sizes() {
                 assert!(dialog[1] >= 0. && dialog[1] + dialog[3] <= size.1 + 0.5);
                 assert!(has(&rt, "close-settings"));
             }
-            let (w, h) = ((size.0 * 2.) as u32, (size.1 * 2.) as u32);
-            painter.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-            painter.prepare(
-                &gpu.device,
-                &gpu.queue,
-                &mut rt.text.atlas,
-                &rt.instances,
-                (w, h),
-            );
-            let target = rune::render::Offscreen::new(&gpu.device, w, h);
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            painter.draw(&mut encoder, &target.view, rt.clear_color());
-            target.copy(&mut encoder);
-            gpu.queue.submit([encoder.finish()]);
-            rune::render::write_png(
+            Camera::capture(
+                &gpu,
+                &mut painter,
+                &mut rt,
                 &dir.join(format!("m27-{name}-{capture}.png")),
-                w,
-                h,
-                &target.read(&gpu.device),
-            )
-            .unwrap();
+                CaptureContent::Drawn,
+            );
         }
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
