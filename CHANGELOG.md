@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Hide toolbar buttons ([#323](https://github.com/shuv1337/rex-rune/issues/323)):** Settings → Interface → Toolbar can hide the sidebar toggle, session selector, Commands, New tab and Settings buttons to make more room for tabs. Tab scrolling, status chips, drag space and the window's own controls stay available. The switch is off by default and applies whenever the toolbar is visible, including on hover and in the macOS title row. Requested by [@xnmp](https://github.com/xnmp).
+
 ### Changed
 
 - **Rune `2b7af1de`:** Advances Rune, `rune-kit`, `rune-theme-opencode` and the four remaining upstream registry patches from `9917f7d5` by 602 commits. On Linux, Rune can fall back to hardware OpenGL/GLES when hardware Vulkan is unavailable; it still tries Vulkan first and loads EGL lazily ([#5513](https://github.com/anomalyco/rune/pull/5513)). On macOS, Rune reads AppKit's live appearance under Appearance Auto, so Rex's system theme can follow automatic light and dark changes even when the stored preference is stale ([#5555](https://github.com/anomalyco/rune/pull/5555)). `rune-kit` keeps its existing API as a facade over `rune-kit-core` ([#5485](https://github.com/anomalyco/rune/pull/5485)), and Nix stages the shaders `rune-paint` reads from the new `rune-render` crate ([#5377](https://github.com/anomalyco/rune/pull/5377)). All five standing Rex patches carry forward; the fix for scrolled-in AT-SPI rows ([#271](https://github.com/shuv1337/rex-rune/issues/271)) now lives in the renamed `rune-accesskit-atspi-common` adapter ([#4613](https://github.com/anomalyco/rune/pull/4613)). `wayland-csd-frame` and `audio-decode` stay off.

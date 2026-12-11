@@ -322,7 +322,9 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         76.
     };
     let (ax, ay) = panel.anchor.unwrap_or((
-        if sessions && s.unified_title {
+        if sessions && s.settings.interface.hide_toolbar_buttons {
+            (vw - width) / 2.
+        } else if sessions && s.unified_title {
             // Only a drawn title row has a session button to open under.
             if super::toolbar_reveal::placement(s) == super::toolbar_reveal::Placement::None {
                 vw - width - MARGIN

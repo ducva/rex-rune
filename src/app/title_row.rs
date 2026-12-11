@@ -210,13 +210,15 @@ fn start(s: &Workspace) -> El {
         .gap(6.)
         .center_y()
         .window_drag()
-        .child(chrome_button(
-            "toggle-sidebar",
-            &SIDEBAR,
-            &s.shortcut_help("Toggle sidebar", "client.sidebar.toggle"),
-            CONTROL,
-            |s, tx| s.perform(Intent::Sidebar, tx),
-        ))
+        .children((!s.settings.interface.hide_toolbar_buttons).then(|| {
+            chrome_button(
+                "toggle-sidebar",
+                &SIDEBAR,
+                &s.shortcut_help("Toggle sidebar", "client.sidebar.toggle"),
+                CONTROL,
+                |s, tx| s.perform(Intent::Sidebar, tx),
+            )
+        }))
 }
 
 /// The title row where the toolbar has its row (or floats it over the title strip).
@@ -227,6 +229,7 @@ pub fn title_row(s: &Workspace) -> El {
         .is_some_and(|w| pane_header::in_title(s, w));
     let tabs = shows_tabs(s);
     let fill = tabs && s.settings.interface.tabs_fill_available_space;
+    let hide_buttons = s.settings.interface.hide_toolbar_buttons;
     let bar = start(s)
         .child(if tabs {
             tab_track(s, 30., 24.)
@@ -245,47 +248,59 @@ pub fn title_row(s: &Workspace) -> El {
                 .min_w(48.)
                 .h_full(),
         )
-        .child(session_button(s))
-        .children(s.multi_server_enabled().then(|| {
-            // As in the toolbar: one name for assistive technology, lit while split.
-            let ink = rgb(if s.slots.in_workspace() {
-                accent()
-            } else {
-                muted()
-            });
-            chrome_button_in(
-                "workspace-split",
-                &SPLIT_RIGHT,
-                "Split workspace",
-                &super::toolbar::workspace_split_help(s),
-                CONTROL,
-                ink,
-                super::toolbar::workspace_split_press,
-            )
-            .on_secondary_press(|s: &mut Workspace, _, _| s.open_workspace_split_menu())
-        }))
-        .child(chrome_button(
-            "commands",
-            &COMMAND,
-            &s.shortcut_help("Commands, sessions and tabs", "client.palette.toggle"),
+        .children((!hide_buttons).then(|| session_button(s)))
+        .children(workspace_split(s));
+    let bar = if hide_buttons {
+        bar
+    } else {
+        app_buttons(s, bar)
+    };
+    pane_end(s, bar, !hide_buttons || s.multi_server_enabled())
+}
+
+fn workspace_split(s: &Workspace) -> Option<El> {
+    s.multi_server_enabled().then(|| {
+        // As in the toolbar: one name for assistive technology, lit while split.
+        let ink = rgb(if s.slots.in_workspace() {
+            accent()
+        } else {
+            muted()
+        });
+        chrome_button_in(
+            "workspace-split",
+            &SPLIT_RIGHT,
+            "Split workspace",
+            &super::toolbar::workspace_split_help(s),
             CONTROL,
-            |s, _| s.picker(false),
-        ))
-        .child(chrome_button(
-            "new-tab",
-            &PLUS,
-            &s.shortcut_help("New tab", "client.tab.new"),
-            CONTROL,
-            |s, tx| s.perform(Intent::NewWindow, tx),
-        ))
-        .child(chrome_button(
-            "settings",
-            &SETTINGS,
-            &s.shortcut_help("Settings", "client.settings"),
-            CONTROL,
-            |s, tx| s.perform(Intent::Settings, tx),
-        ));
-    pane_end(s, bar, true)
+            ink,
+            super::toolbar::workspace_split_press,
+        )
+        .on_secondary_press(|s: &mut Workspace, _, _| s.open_workspace_split_menu())
+    })
+}
+
+fn app_buttons(s: &Workspace, bar: El) -> El {
+    bar.child(chrome_button(
+        "commands",
+        &COMMAND,
+        &s.shortcut_help("Commands, sessions and tabs", "client.palette.toggle"),
+        CONTROL,
+        |s, _| s.picker(false),
+    ))
+    .child(chrome_button(
+        "new-tab",
+        &PLUS,
+        &s.shortcut_help("New tab", "client.tab.new"),
+        CONTROL,
+        |s, tx| s.perform(Intent::NewWindow, tx),
+    ))
+    .child(chrome_button(
+        "settings",
+        &SETTINGS,
+        &s.shortcut_help("Settings", "client.settings"),
+        CONTROL,
+        |s, tx| s.perform(Intent::Settings, tx),
+    ))
 }
 
 /// The lone pane's own buttons at the row's far end, when its header is this row, set off

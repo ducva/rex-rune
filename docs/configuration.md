@@ -220,6 +220,15 @@ close a panel with Escape first. Your window manager's configured Move and Close
 keys still work with no titlebar visible. Bindings remain removable/rebindable.
 [M2.7 scope and checks](plans/m2.7-toolbar-visibility.md).
 
+**Hide toolbar buttons** in Interface → Toolbar removes the sidebar toggle,
+session selector, Commands, New tab and Settings buttons. Tabs, their scroll
+arrows, status chips, drag space and the window's own buttons stay available.
+The experimental workspace menu keeps its own button when available. Use
+Commands or your shortcuts to run the same actions. This applies whenever the
+toolbar is visible, including on hover and in the macOS title row. The switch
+is off by default and is saved locally as `interface.hide_toolbar_buttons: true`
+only when on.
+
 **Window buttons** on Linux follow the desktop's button layout; there is no setting
 in Rex. The toolbar ends in Close alone by default. Where the desktop's Settings
 portal answers GNOME's `org.gnome.desktop.wm.preferences` `button-layout` (GNOME

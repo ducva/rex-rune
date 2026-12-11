@@ -42,6 +42,12 @@ pub enum CloseConfirm {
 #[serde(default)]
 pub struct InterfaceConfig {
     pub toolbar: ToolbarBehavior,
+    /// Omit app buttons from the toolbar while keeping tabs and status.
+    #[serde(
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "hide_toolbar_buttons"
+    )]
+    pub hide_toolbar_buttons: bool,
     /// When closing a tab, pane or session asks first.
     #[serde(skip_serializing_if = "CloseConfirm::is_default")]
     pub close_confirm: CloseConfirm,
@@ -72,6 +78,10 @@ pub struct InterfaceConfig {
     pub focus_follows_mouse: bool,
 }
 
+fn hide_toolbar_buttons<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(d)? == serde_json::Value::Bool(true))
+}
+
 impl CloseConfirm {
     fn is_default(&self) -> bool {
         *self == Self::default()
@@ -82,6 +92,7 @@ impl Default for InterfaceConfig {
     fn default() -> Self {
         Self {
             toolbar: ToolbarBehavior::default(),
+            hide_toolbar_buttons: false,
             close_confirm: CloseConfirm::default(),
             tabs_fill_available_space: false,
             tab_numbers: false,
@@ -154,6 +165,20 @@ mod tests {
         ] {
             let settings: Settings = serde_json::from_value(value).unwrap();
             assert_eq!(settings.interface.toolbar, ToolbarBehavior::Always);
+        }
+    }
+
+    #[test]
+    fn hide_toolbar_buttons_requires_an_explicit_true() {
+        for (interface, hidden) in [
+            (json!({}), false),
+            (json!({"hide_toolbar_buttons": false}), false),
+            (json!({"hide_toolbar_buttons": "future_mode"}), false),
+            (json!({"hide_toolbar_buttons": true}), true),
+        ] {
+            let settings: Settings =
+                serde_json::from_value(json!({"interface": interface})).unwrap();
+            assert_eq!(settings.interface.hide_toolbar_buttons, hidden);
         }
     }
 

@@ -10,7 +10,7 @@
 use super::{
     platform::chrome::buttons::{Button, Side},
     theme::*,
-    toolbar::bar_button,
+    toolbar::{GAP, bar_button},
     toolbar_reveal,
     workspace::Workspace,
 };
@@ -94,16 +94,31 @@ pub fn corners(s: &Workspace) -> [bool; 2] {
 pub fn left_width(s: &Workspace) -> f32 {
     match shown(s, &s.window_buttons.left).len() {
         0 => MARGIN,
-        n => MARGIN + WIDTH * n as f32 + DIVIDER + 8.,
+        n => MARGIN + WIDTH * n as f32 + GAP + divider_width(s),
     }
 }
 
-/// What follows Settings at the toolbar's right end, to the window's edge: its margin, or
-/// the divider and the right end's buttons.
+/// What follows Settings (drag space with app buttons hidden) to the window's edge.
 pub fn right_width(s: &Workspace) -> f32 {
     match shown(s, &s.window_buttons.right).len() {
         0 => MARGIN,
-        n => 6. + DIVIDER + WIDTH * n as f32 + MARGIN,
+        n => right_spacing(s) + WIDTH * n as f32 + MARGIN,
+    }
+}
+
+fn divider_width(s: &Workspace) -> f32 {
+    if s.settings.interface.hide_toolbar_buttons {
+        0.
+    } else {
+        DIVIDER
+    }
+}
+
+fn right_spacing(s: &Workspace) -> f32 {
+    if s.settings.interface.hide_toolbar_buttons {
+        GAP
+    } else {
+        6. + DIVIDER
     }
 }
 
@@ -117,7 +132,7 @@ pub fn widths(s: &Workspace) -> [i32; 2] {
 /// is what the bar's width thresholds were set for. The bar sizes its chips and its tabs
 /// for a bar that much narrower (`Workspace::bar_room`).
 pub fn reserve(s: &Workspace) -> f32 {
-    let close_alone = MARGIN + 6. + DIVIDER + WIDTH + MARGIN;
+    let close_alone = MARGIN + right_spacing(s) + WIDTH + MARGIN;
     (left_width(s) + right_width(s) - close_alone).max(0.)
 }
 
@@ -179,7 +194,10 @@ pub fn left(s: &Workspace) -> Option<El> {
                 let width = if i == 0 { WIDTH + MARGIN } else { WIDTH };
                 button(s, b, width, true)
             }))
-            .child(divider("toolbar-divider-left").ml(6.)),
+            .children(
+                (!s.settings.interface.hide_toolbar_buttons)
+                    .then(|| divider("toolbar-divider-left").ml(6.)),
+            ),
     )
 }
 
@@ -188,7 +206,7 @@ pub fn right(s: &Workspace) -> Vec<El> {
     let buttons = shown(s, &s.window_buttons.right);
     let last = buttons.len().saturating_sub(1);
     let mut out = Vec::with_capacity(buttons.len() + 1);
-    if !buttons.is_empty() {
+    if !buttons.is_empty() && !s.settings.interface.hide_toolbar_buttons {
         out.push(divider("toolbar-divider").mx(6.));
     }
     out.extend(buttons.iter().enumerate().map(|(i, &b)| {

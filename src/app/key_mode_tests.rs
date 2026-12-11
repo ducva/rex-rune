@@ -774,7 +774,11 @@ fn bar_controls_fit(rt: &Runtime<Workspace>, width: f32, note: &str) {
         "new-tab",
         "settings",
     ] {
-        assert!(has(rt, key), "{note}: {key} is drawn");
+        assert_eq!(
+            has(rt, key),
+            !rt.state.settings.interface.hide_toolbar_buttons,
+            "{note}: {key} follows Hide toolbar buttons"
+        );
     }
     assert!(
         rt.state.multi_server_enabled() || !has(rt, "workspace-split"),
@@ -852,8 +856,8 @@ fn bar_controls_fit(rt: &Runtime<Workspace>, width: f32, note: &str) {
                 "{note}: the chip keeps room for its name: {chip:?}"
             );
             assert!(
-                chip[0] + chip[2] <= rect(rt, "settings")[0] + 0.5,
-                "{note}: the chip clears Settings: {chip:?}"
+                chip[0] + chip[2] <= drag[0] + 0.5,
+                "{note}: the chip clears the drag space: {chip:?}"
             );
             if has(rt, "pending-sequence") {
                 assert!(
@@ -885,14 +889,16 @@ fn with_download(ws: &mut Workspace) {
 #[test]
 fn the_chip_row_keeps_the_controls_and_tab_arrows_at_640() {
     for (layout, reserve) in WINDOW_LAYOUTS {
-        chip_row_at_640(layout, reserve, false);
+        for hidden in [false, true] {
+            chip_row_at_640(layout, reserve, false, hidden);
+        }
     }
 }
 
 #[test]
 fn the_chip_row_keeps_split_workspace_and_every_window_button_at_640() {
     for (layout, reserve) in WINDOW_LAYOUTS {
-        chip_row_at_640(layout, reserve, true);
+        chip_row_at_640(layout, reserve, true, false);
         // With no live chip, Split workspace has its place beside every layout's buttons.
         let (mut ws, _rx) = tabbed_workspace("split");
         lay_out(&mut ws, layout);
@@ -905,15 +911,20 @@ fn the_chip_row_keeps_split_workspace_and_every_window_button_at_640() {
     }
 }
 
-fn chip_row_at_640(layout: &str, reserve: f32, multi: bool) {
+fn chip_row_at_640(layout: &str, reserve: f32, multi: bool, hidden: bool) {
     let (width, height) = (640., 480.);
+    let workspace = || {
+        let (mut ws, rx) = tabbed_workspace("split");
+        lay_out(&mut ws, layout);
+        ws.settings.experimental.multi_server_workspaces = multi;
+        ws.settings.interface.hide_toolbar_buttons = hidden;
+        with_modes(&mut ws, false);
+        (ws, rx)
+    };
 
     // A long mode alone: the arrows keep their whole hit areas inside the track.
     {
-        let (mut ws, _rx) = tabbed_workspace("split");
-        lay_out(&mut ws, layout);
-        ws.settings.experimental.multi_server_workspaces = multi;
-        with_modes(&mut ws, false);
+        let (ws, _rx) = workspace();
         let mut rt = runtime_at(ws, (width, height));
         settle(&mut rt);
         assert_eq!(
@@ -925,16 +936,15 @@ fn chip_row_at_640(layout: &str, reserve: f32, multi: bool) {
         settle(&mut rt);
         assert_eq!(chip_text(&rt).as_deref(), Some(LONG));
         bar_controls_fit(&rt, width, "a long mode");
-        assert!(has(&rt, "previous-tabs") && has(&rt, "next-tabs"));
+        if !hidden {
+            assert!(has(&rt, "previous-tabs") && has(&rt, "next-tabs"));
+        }
         std::fs::remove_file(&rt.state.settings_path).ok();
     }
 
     // The failing combination: a long mode and a pending sequence together.
     {
-        let (mut ws, _rx) = tabbed_workspace("split");
-        lay_out(&mut ws, layout);
-        ws.settings.experimental.multi_server_workspaces = multi;
-        with_modes(&mut ws, false);
+        let (mut ws, _rx) = workspace();
         let (sender, _sent) = flume::unbounded();
         for block in ["block:b", "block:c"] {
             framed_terminal(&mut ws, block, &sender, b"$ cargo test\r\nok");
@@ -973,12 +983,9 @@ fn chip_row_at_640(layout: &str, reserve: f32, multi: bool) {
     }
 
     // A long host name as well: the identity chip gives up its extra width first.
-    {
-        let (mut ws, _rx) = tabbed_workspace("split");
-        lay_out(&mut ws, layout);
-        ws.settings.experimental.multi_server_workspaces = multi;
+    if !hidden {
+        let (mut ws, _rx) = workspace();
         ws.settings.hosts[0].label = "a-long-host-name-on-the-identity-chip".into();
-        with_modes(&mut ws, false);
         let mut rt = runtime_at(ws, (width, height));
         settle(&mut rt);
         ctrl(&mut rt, Code::KeyR, 'r');
@@ -1007,10 +1014,7 @@ fn chip_row_at_640(layout: &str, reserve: f32, multi: bool) {
 
     // A download chip takes its room too, in its existing short narrow form.
     {
-        let (mut ws, _rx) = tabbed_workspace("split");
-        lay_out(&mut ws, layout);
-        ws.settings.experimental.multi_server_workspaces = multi;
-        with_modes(&mut ws, false);
+        let (mut ws, _rx) = workspace();
         with_download(&mut ws);
         let mut rt = runtime_at(ws, (width, height));
         settle(&mut rt);
@@ -1025,10 +1029,7 @@ fn chip_row_at_640(layout: &str, reserve: f32, multi: bool) {
 
     // With no mode the bar is what it was: a pending sequence still fits.
     {
-        let (mut ws, _rx) = tabbed_workspace("split");
-        lay_out(&mut ws, layout);
-        ws.settings.experimental.multi_server_workspaces = multi;
-        with_modes(&mut ws, false);
+        let (ws, _rx) = workspace();
         let mut rt = runtime_at(ws, (width, height));
         settle(&mut rt);
         assert!(!has(&rt, "mode-chip"));

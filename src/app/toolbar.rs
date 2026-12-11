@@ -1,6 +1,7 @@
 //! The 52pt bar on the window ground: sidebar toggle, identity chip, tab track, drag space,
-//! Split workspace (with multi-server workspaces on), Commands, New tab and Settings, a divider, and the window's own buttons where the desktop's
-//! layout puts them (`window_controls.rs`): Close alone at the right unless it says otherwise.
+//! Split workspace (with multi-server workspaces on), Commands, New tab and Settings, a divider,
+//! and the window's own buttons where the desktop's layout puts them (`window_controls.rs`).
+//! Hide toolbar buttons leaves tabs, status, drag space, window buttons and the workspace menu.
 //! Tooltips name each control's shortcut from the effective keymap (`keycaps.rs`), never from a
 //! literal.
 use super::{
@@ -46,7 +47,7 @@ const DOWNLOAD_CHIP_FULL: f32 = 190.;
 /// The widest the Activity chip's label gets (`12 need you`).
 const ACTIVITY_CHIP: f32 = 110.;
 /// The bar's gap, and the window that is always left to drag.
-const GAP: f32 = 8.;
+pub(super) const GAP: f32 = 8.;
 const DRAG_SPACE: f32 = 48.;
 
 /// The tab track's floor while both arrows are drawn: their whole 26 pt hit areas, the track's
@@ -101,27 +102,34 @@ fn shortfall(s: &Workspace) -> f32 {
     over(s, split_fits(s))
 }
 
-/// What the identity chip and the mode chip can give up between them.
-fn give(s: &Workspace) -> f32 {
-    IDENTITY_MIN - IDENTITY_SQUEEZED
-        + if s.has_mode_chip() {
-            MODE_CHIP_FLOOR - MODE_CHIP_SQUEEZED
-        } else {
-            0.
-        }
+/// An absent identity chip has no width to give up.
+fn identity_give(s: &Workspace) -> f32 {
+    if s.settings.interface.hide_toolbar_buttons {
+        0.
+    } else {
+        IDENTITY_MIN - IDENTITY_SQUEEZED
+    }
 }
 
 /// Split workspace is drawn while multi-server workspaces are on, unless the window buttons
 /// and live chips already take all the bar can give: then it is left to Commands and its
 /// shortcut, as no other button leaves the window for it.
 fn split_fits(s: &Workspace) -> bool {
-    s.multi_server_enabled() && over(s, true) <= give(s)
+    s.multi_server_enabled()
+        && over(s, true)
+            <= identity_give(s)
+                + if s.has_mode_chip() {
+                    MODE_CHIP_FLOOR - MODE_CHIP_SQUEEZED
+                } else {
+                    0.
+                }
 }
 
 /// The bar's floors past the window, with or without Split workspace.
 ///
 /// The parts are `toolbar`'s children in order; an absent one takes neither width nor gap.
 fn over(s: &Workspace, split: bool) -> f32 {
+    let show_buttons = !s.settings.interface.hide_toolbar_buttons;
     let sequence = s.settings.terminal.key_sequence_hints
         && s.bindings.pending_label(s.effective_keymap()).is_some();
     let download = super::downloads_view::chip_label(s).map(|chip| {
@@ -132,8 +140,8 @@ fn over(s: &Workspace, split: bool) -> f32 {
         }
     });
     let parts = [
-        Some(30.),
-        Some(IDENTITY_MIN),
+        show_buttons.then_some(30.),
+        show_buttons.then_some(IDENTITY_MIN),
         has_tab_track(s).then_some(TAB_TRACK_ARROWS),
         s.has_mode_chip().then_some(MODE_CHIP_FLOOR),
         sequence.then_some(SEQUENCE_CHIP_FLOOR),
@@ -141,7 +149,8 @@ fn over(s: &Workspace, split: bool) -> f32 {
         s.activity_chip_shown().map(|_| ACTIVITY_CHIP),
         download,
         Some(DRAG_SPACE),
-        Some(if split { 4. } else { 3. } * 36.),
+        (!show_buttons && split).then_some(36.),
+        show_buttons.then_some(if split { 4. } else { 3. } * 36.),
     ];
     let drawn = parts.iter().flatten();
     let gaps = GAP * (drawn.clone().count() - 1) as f32;
@@ -166,7 +175,7 @@ fn identity_floor(s: &Workspace) -> f32 {
 
 /// The mode chip's floor: its own, less what the identity chip could not give.
 fn mode_chip_floor(s: &Workspace) -> f32 {
-    let left = shortfall(s) - (IDENTITY_MIN - IDENTITY_SQUEEZED);
+    let left = shortfall(s) - identity_give(s);
     (MODE_CHIP_FLOOR - left.max(0.)).max(MODE_CHIP_SQUEEZED)
 }
 
@@ -890,6 +899,13 @@ pub fn toolbar(s: &Workspace) -> El {
     let fill = s.settings.interface.tabs_fill_available_space && has_tab_track(s);
     let window_buttons = window_controls::right(s);
     let at_right = !window_buttons.is_empty();
+    let show_buttons = !s.settings.interface.hide_toolbar_buttons;
+    let (split, end_split) = if show_buttons {
+        (None, workspace_split(s))
+    } else {
+        (workspace_split(s), None)
+    };
+    let has_end = show_buttons || at_right;
     row()
         .key("toolbar")
         .w_full()
@@ -900,18 +916,21 @@ pub fn toolbar(s: &Workspace) -> El {
         } else {
             MARGIN
         })
+        .pr(if has_end { 0. } else { MARGIN })
         .gap(GAP)
         .center_y()
         .window_drag()
         .children(window_controls::left(s))
-        .child(chrome_button(
-            "toggle-sidebar",
-            &SIDEBAR,
-            &s.shortcut_help("Toggle sidebar", "client.sidebar.toggle"),
-            30.,
-            |s, tx| s.perform(Intent::Sidebar, tx),
-        ))
-        .child(identity(s))
+        .children(show_buttons.then(|| {
+            chrome_button(
+                "toggle-sidebar",
+                &SIDEBAR,
+                &s.shortcut_help("Toggle sidebar", "client.sidebar.toggle"),
+                30.,
+                |s, tx| s.perform(Intent::Sidebar, tx),
+            )
+        }))
+        .children(show_buttons.then(|| identity(s)))
         // A part that is absent is no child at all: an empty one would still take a gap.
         .children(has_tab_track(s).then(|| tab_track(s, 34., 28.)))
         .children(mode_chip_at(s, mode_chip_floor(s)))
@@ -926,42 +945,42 @@ pub fn toolbar(s: &Workspace) -> El {
                 .min_w(DRAG_SPACE)
                 .h_full(),
         )
-        .child(
-            row()
-                .center_y()
-                .children(workspace_split(s))
-                .child(bar_button(
-                    "commands",
-                    &COMMAND,
-                    "Commands",
-                    &s.shortcut_help("Commands, sessions and tabs", "client.palette.toggle"),
-                    36.,
-                    false,
-                    |s, _| s.picker(false),
-                ))
-                .child(bar_button(
-                    "new-tab",
-                    &PLUS,
-                    "New tab",
-                    &s.shortcut_help("New tab", "client.tab.new"),
-                    36.,
-                    false,
-                    |s, tx| s.perform(Intent::NewWindow, tx),
-                ))
-                .child(bar_button(
-                    "settings",
-                    &SETTINGS,
-                    "Settings",
-                    &s.shortcut_help("Settings", "client.settings"),
-                    36.,
-                    false,
-                    |s, tx| s.perform(Intent::Settings, tx),
-                ))
-                // The system's frame has its own buttons, and so does a desktop whose
-                // layout puts them all at the left.
-                .children(window_buttons)
-                .pr(if at_right { 0. } else { MARGIN }),
-        )
+        .children(split)
+        .children(has_end.then(|| {
+            let mut end = row().center_y().children(end_split);
+            if show_buttons {
+                end = end
+                    .child(bar_button(
+                        "commands",
+                        &COMMAND,
+                        "Commands",
+                        &s.shortcut_help("Commands, sessions and tabs", "client.palette.toggle"),
+                        36.,
+                        false,
+                        |s, _| s.picker(false),
+                    ))
+                    .child(bar_button(
+                        "new-tab",
+                        &PLUS,
+                        "New tab",
+                        &s.shortcut_help("New tab", "client.tab.new"),
+                        36.,
+                        false,
+                        |s, tx| s.perform(Intent::NewWindow, tx),
+                    ))
+                    .child(bar_button(
+                        "settings",
+                        &SETTINGS,
+                        "Settings",
+                        &s.shortcut_help("Settings", "client.settings"),
+                        36.,
+                        false,
+                        |s, tx| s.perform(Intent::Settings, tx),
+                    ));
+            }
+            end.children(window_buttons)
+                .pr(if at_right { 0. } else { MARGIN })
+        }))
 }
 
 impl Workspace {

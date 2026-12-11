@@ -155,22 +155,39 @@ fn interface(s: &Workspace) -> El {
         section(
             "Toolbar",
             [
-                card([select_row(
-                    "toolbar-behavior",
-                    "Toolbar visibility",
-                    if s.unified_title {
-                        "Show on hover and Hidden keep only a title strip beside the window's \
-                         buttons, and in full screen give its row to the terminals."
-                    } else {
-                        "Show on hover and Hidden give its row to the terminals."
-                    },
-                    &["Always show", "Show on hover", "Hidden"],
-                    TOOLBARS
-                        .iter()
-                        .position(|t| *t == s.settings.interface.toolbar)
-                        .unwrap_or_default(),
-                    |s, i, tx| s.set_toolbar(TOOLBARS[i.min(TOOLBARS.len() - 1)], tx),
-                )]),
+                card([
+                    select_row(
+                        "toolbar-behavior",
+                        "Toolbar visibility",
+                        if s.unified_title {
+                            "Show on hover and Hidden keep only a title strip beside the window's \
+                             buttons, and in full screen give its row to the terminals."
+                        } else {
+                            "Show on hover and Hidden give its row to the terminals."
+                        },
+                        &["Always show", "Show on hover", "Hidden"],
+                        TOOLBARS
+                            .iter()
+                            .position(|t| *t == s.settings.interface.toolbar)
+                            .unwrap_or_default(),
+                        |s, i, tx| s.set_toolbar(TOOLBARS[i.min(TOOLBARS.len() - 1)], tx),
+                    ),
+                    setting(
+                        "Hide toolbar buttons",
+                        "The same actions stay in Commands and on their shortcuts.",
+                        Switch::new(s.settings.interface.hide_toolbar_buttons)
+                            .label("Hide toolbar buttons")
+                            .hide_label()
+                            .on_toggle(|s: &mut Workspace| {
+                                s.settings.interface.hide_toolbar_buttons =
+                                    !s.settings.interface.hide_toolbar_buttons;
+                                s.reveal_tab_again = true;
+                                s.save();
+                            })
+                            .build(k)
+                            .key("hide-toolbar-buttons"),
+                    ),
+                ]),
                 {
                     let keys =
                         s.shortcut_detail(super::toolbar_reveal::TOGGLE, &serde_json::Value::Null);

@@ -124,6 +124,8 @@ mod terminal_settings_tests;
 mod title_row_tests;
 #[path = "titles_tests.rs"]
 mod titles_tests;
+#[path = "toolbar_buttons_tests.rs"]
+mod toolbar_buttons_tests;
 #[path = "toolbar_reveal_tests.rs"]
 mod toolbar_reveal_tests;
 #[path = "updates_tests.rs"]
