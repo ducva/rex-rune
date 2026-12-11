@@ -1,5 +1,4 @@
-//! The optional host → session sidebar. It slides in and out; rows activate on click only
-//! (keyboard session navigation is the Ctrl K switcher, so arrows never switch sessions).
+//! The optional sidebar. Ctrl K searches sessions or, in By state, terminals.
 use super::{
     activity::{
         progress_bar, tab_activity, tab_name, tab_programs, tab_progress, tab_word_with_working,
@@ -23,7 +22,8 @@ const SESSION_ROW: f32 = 32.;
 const NOTE_ROW: f32 = 28.;
 const GROUP_GAP: f32 = 12.;
 
-fn host_header(s: &Workspace, index: usize) -> El {
+/// A host heads its sessions, or has a terminal count in Machines.
+pub(super) fn host_header(s: &Workspace, index: usize, terminals: Option<usize>) -> El {
     let config = &s.settings.hosts[index];
     let connected = s.hosts[index].model.connected;
     let active = index == s.active;
@@ -53,6 +53,27 @@ fn host_header(s: &Workspace, index: usize) -> El {
                 tx.blur();
             })
             .child(glyph(&PLUS, 13., rgb(muted_on_rail())))
+    } else if terminals.is_some() {
+        row()
+            .key(format!("retry-host:{index}"))
+            .role("button")
+            .label(format!("Retry connection to {}", config.label))
+            .help(s.hosts[index].model.status.clone())
+            .h(22.)
+            .px(6.)
+            .center()
+            .radius(6.)
+            .hover(tint(0.06))
+            .press(tint(0.1))
+            .cursor(Cursor::Pointer)
+            .preserve_focus_on_press(true)
+            .tab_index(-1)
+            .on_press(move |s: &mut Workspace, tx: &mut Tx| {
+                s.clear_focus_history_walk();
+                s.send(index, HostCommand::Reconnect);
+                tx.blur();
+            })
+            .child(text("Retry").font(medium(11.5)).color(rgb(accent())))
     } else {
         el().key(format!("host-new-session-slot:{index}"))
             .size(22., 22.)
@@ -60,13 +81,13 @@ fn host_header(s: &Workspace, index: usize) -> El {
     row()
         .key(format!("host:{index}"))
         .h(HOST_ROW)
-        .pl(2.)
+        .pl(if terminals.is_some() { 10. } else { 2. })
         // The + lines up under the panel header's +.
         .pr(1.)
         .gap(4.)
         .center_y()
         .on_secondary_press(move |s: &mut Workspace, p, _| s.host_menu(index, (p.x, p.y)))
-        .child(
+        .children(terminals.is_none().then(|| {
             el().key(format!("host-disclosure:{index}"))
                 .role("button")
                 .label(if config.collapsed {
@@ -95,8 +116,8 @@ fn host_header(s: &Workspace, index: usize) -> El {
                     if config.collapsed { &RIGHT } else { &CHEVRON },
                     13.,
                     rgb(muted_on_rail()),
-                )),
-        )
+                ))
+        }))
         .child(
             row()
                 .key(format!("host-label:{index}"))
@@ -115,14 +136,32 @@ fn host_header(s: &Workspace, index: usize) -> El {
                 })
                 .child(glyph(s.host_icon(index), 13., tone))
                 .child(
-                    text(config.label.clone())
-                        .font(label_caps())
-                        .text_case(rune::TextCase::Uppercase)
-                        .color(tone)
-                        .truncate()
-                        .grow(1.)
-                        .shrink(),
+                    if terminals.is_some() {
+                        text(config.label.clone()).font(ui(12.5))
+                    } else {
+                        text(config.label.clone())
+                            .font(label_caps())
+                            .text_case(rune::TextCase::Uppercase)
+                    }
+                    .color(tone)
+                    .truncate()
+                    .grow(1.)
+                    .shrink(),
                 ),
+        )
+        .children(
+            terminals
+                .filter(|_| connected && !s.hosts[index].model.activity_reading)
+                .map(|count| {
+                    text(count.to_string())
+                        .key(format!("machine-count:{index}"))
+                        .label(format!(
+                            "{count} terminal{}",
+                            if count == 1 { "" } else { "s" }
+                        ))
+                        .font(medium(10.5))
+                        .color(rgb(muted_on_rail()))
+                }),
         )
         .child(plus)
 }
@@ -676,16 +715,20 @@ fn new_session(s: &Workspace, index: usize) -> El {
 /// The Find a session chip. Its shortcut shows only while it fits, so the words stay whole
 /// in a narrow sidebar: the keycaps are the first thing to go.
 fn session_search(s: &Workspace, width: f32) -> El {
-    const LABEL: &str = "Find a session";
+    let label = if s.by_state() {
+        "Find a terminal"
+    } else {
+        "Find a session"
+    };
     let chords = s.shortcut_chords("session.switch", &serde_json::Value::Null);
     // The chip's padding and gaps, the glyph, and the words.
-    let prose = 20. + 14. + 8. + rune::text::measure(LABEL, &[], ui(12.5), None).0;
+    let prose = 20. + 14. + 8. + rune::text::measure(label, &[], ui(12.5), None).0;
     let fit = !chords.is_empty() && prose + 8. + keycaps::width(&chords) <= width;
     let mut find = chip(
         row()
             .key("session-search")
             .role("button")
-            .label(LABEL)
+            .label(label)
             .h(32.)
             .px(10.)
             .gap(8.)
@@ -694,12 +737,12 @@ fn session_search(s: &Workspace, width: f32) -> El {
             .cursor(Cursor::Pointer)
             .preserve_focus_on_press(true)
             .on_press(|s: &mut Workspace, tx: &mut Tx| {
-                s.picker(true);
+                s.switch_or_find();
                 tx.blur();
             })
             .child(glyph(&SEARCH, 14., rgb(muted_on_rail())))
             .child(
-                text(LABEL)
+                text(label)
                     .font(ui(12.5))
                     .color(rgb(muted_on_rail()))
                     .truncate()
@@ -775,15 +818,9 @@ fn hidden_hosts_note(s: &Workspace, hidden: usize) -> El {
         .label(word)
 }
 
-pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
-    let mut list = col().key("sidebar-content").px(8.);
+fn sessions(s: &Workspace, mut list: El) -> (El, f32, usize) {
     let mut hidden = 0;
     let mut height = 0.;
-    if s.multi_server_enabled() {
-        let (group, tall) = workspaces_group(s);
-        list = list.child(group);
-        height += tall;
-    }
     for (index, host) in s.hosts.iter().enumerate() {
         if !s.host_visible_in_sidebar(index) {
             hidden += 1;
@@ -793,7 +830,7 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         let mut group = col()
             .key(format!("group:{index}"))
             .gap(2.)
-            .child(host_header(s, index));
+            .child(host_header(s, index, None));
         height += HOST_ROW;
         if !config.collapsed {
             for session in &host.model.sessions {
@@ -854,6 +891,24 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         list = list.child(group.pb(GROUP_GAP));
         height += GROUP_GAP;
     }
+    (list, height, hidden)
+}
+
+pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
+    let mut list = col().key("sidebar-content").px(8.);
+    let mut height = 0.;
+    if s.multi_server_enabled() {
+        let (group, tall) = workspaces_group(s);
+        list = list.child(group);
+        height += tall;
+    }
+    let by_state = s.by_state();
+    let (mut list, tall, hidden) = if by_state {
+        super::terminal_list::list(s, list)
+    } else {
+        sessions(s, list)
+    };
+    height += tall;
     if hidden > 0 {
         // Zero room when nothing is hidden: the line is only there when it says something.
         list = list.child(hidden_hosts_note(s, hidden).mb(GROUP_GAP));
@@ -876,13 +931,15 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         .rearrange
         .measure_rail(scroller, super::drag::Rail::Sidebar);
     if overflow {
-        scroller = scroller.on_scroll_offset(fx.watch(width, viewport, |offset, max| {
-            if offset < max - 1. {
-                "More sessions and hosts below".into()
-            } else {
-                "Earlier sessions and hosts above".into()
-            }
-        }));
+        scroller =
+            scroller.on_scroll_offset(fx.watch(width, viewport, move |offset, max| {
+                match (by_state, offset < max - 1.) {
+                    (true, true) => "More terminals and machines below".into(),
+                    (true, false) => "Earlier terminals and machines above".into(),
+                    (false, true) => "More sessions and hosts below".into(),
+                    (false, false) => "Earlier sessions and hosts above".into(),
+                }
+            }));
     }
     let total: usize = s.hosts.iter().map(|h| h.model.sessions.len()).sum();
     let mut area = col().grow(1.).min_h(0.).child(scroller);
@@ -930,7 +987,7 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 .pr(6.)
                 .center_y()
                 .child(
-                    text("Sessions")
+                    text(if by_state { "Terminals" } else { "Sessions" })
                         .font(strong(13.))
                         .color(rgb(ink()))
                         .grow(1.),
@@ -943,8 +1000,21 @@ pub fn sidebar(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                     |s, tx| s.perform(Intent::ChooseHost(String::new()), tx),
                 )),
         )
-        .child(find)
-        .child(area);
+        .child(find);
+    if by_state
+        && let coverage = s.activity_coverage()
+        && !coverage.is_empty()
+    {
+        panel = panel.child(
+            text(coverage)
+                .key("terminal-coverage")
+                .mx(18.)
+                .font(ui(11.))
+                .color(rgb(muted_on_rail()))
+                .wrap(),
+        );
+    }
+    panel = panel.child(area);
     if overflow {
         panel = panel.child(fx.hint_el());
     }

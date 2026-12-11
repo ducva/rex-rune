@@ -4,6 +4,7 @@ use super::{
     notify::NoteTarget,
     panel::{Entry, Intent, PanelKind},
     program_icons::ProgramIcon,
+    terminals::Run,
     theme::{accent, danger, muted, warning},
     workspace::Workspace,
 };
@@ -27,9 +28,19 @@ pub struct Presentation {
 }
 
 pub struct TabTime {
-    epoch: u64,
+    pub(super) epoch: u64,
     state: ProgramState,
     age: Option<Age>,
+    pub(super) run: Run,
+}
+
+/// One cached window, with the position it occupies in its own session.
+pub(super) struct KnownTab<'a> {
+    pub host: usize,
+    pub session: &'a rexrs::api::session::Session,
+    pub window: &'a rexrs::api::session::Window,
+    pub id: &'a str,
+    pub position: usize,
 }
 
 pub struct Elapsed {
@@ -120,7 +131,8 @@ impl Workspace {
                     let Some(window_id) = window.window_id.as_deref() else {
                         continue;
                     };
-                    let state = tab_activity(model, window).state;
+                    let activity = tab_activity(model, window);
+                    let state = activity.state;
                     let candidate = tab_age(model, session, window_id, state, now);
                     let key = (id, window_id.to_owned());
                     let previous = self
@@ -145,12 +157,19 @@ impl Workspace {
                         Some(_) => candidate.map(|a| if a.reported { a } else { Age::live(now) }),
                         None => candidate,
                     };
+                    let run = Run::update(
+                        previous.map(|p| p.run),
+                        &activity,
+                        self.unseen_bells.contains(&key),
+                        now,
+                    );
                     next.push((
                         key,
                         TabTime {
                             epoch: model.activity_epoch,
                             state,
                             age,
+                            run,
                         },
                     ));
                 }
@@ -245,33 +264,64 @@ impl Workspace {
         parts.join(" ")
     }
 
-    /// The list and its toolbar entry point share this cached, connected, unmuted inventory.
-    /// Server session/window order is preserved; nothing is fetched or marked seen.
-    pub fn activity_tabs(&self) -> impl Iterator<Item = (usize, &str, &str, TabActivity)> {
+    pub(super) fn tab_clock(
+        &self,
+        index: usize,
+        session: &str,
+        id: &str,
+        state: ProgramState,
+        now: Instant,
+    ) -> Option<Age> {
+        let host = &self.hosts[index];
+        self.activity_times
+            .get(&(host.id, id.to_owned()))
+            .filter(|t| t.epoch == host.model.activity_epoch && t.state == state)
+            .map(|t| t.age)
+            .unwrap_or_else(|| tab_age(&host.model, session, id, state, now))
+    }
+
+    /// Saved host then server session/window order, including the sweep's background
+    /// views. Callers decide what to do with muted tabs. Nothing is fetched or seen.
+    pub(super) fn known_tabs(&self) -> impl Iterator<Item = KnownTab<'_>> {
         self.hosts
             .iter()
             .enumerate()
             .filter(|(_, h)| h.model.connected)
-            .flat_map(move |(index, host)| {
-                host.model.sessions.iter().flat_map(move |session| {
-                    host.model
-                        .views
-                        .get(&session.session_id)
-                        .into_iter()
-                        .flat_map(move |view| {
-                            view.windows.iter().filter_map(move |window| {
-                                let id = window.window_id.as_deref()?;
-                                (!self.tab_muted(index, id)).then(|| {
-                                    (
-                                        index,
-                                        session.session_id.as_str(),
-                                        id,
-                                        tab_activity(&host.model, window),
-                                    )
+            .flat_map(|(host, h)| {
+                h.model
+                    .sessions
+                    .iter()
+                    .filter_map(move |session| {
+                        Some((session, h.model.views.get(&session.session_id)?))
+                    })
+                    .flat_map(move |(session, view)| {
+                        view.windows
+                            .iter()
+                            .enumerate()
+                            .filter_map(move |(i, window)| {
+                                Some(KnownTab {
+                                    host,
+                                    session,
+                                    window,
+                                    id: window.window_id.as_deref()?,
+                                    position: i + 1,
                                 })
                             })
-                        })
-                })
+                    })
+            })
+    }
+
+    /// The list and its toolbar entry point share this unmuted inventory.
+    pub fn activity_tabs(&self) -> impl Iterator<Item = (usize, &str, &str, TabActivity)> {
+        self.known_tabs()
+            .filter(|t| !self.tab_muted(t.host, t.id))
+            .map(|t| {
+                (
+                    t.host,
+                    t.session.session_id.as_str(),
+                    t.id,
+                    tab_activity(&self.hosts[t.host].model, t.window),
+                )
             })
     }
 
@@ -340,15 +390,7 @@ impl Workspace {
                     } else {
                         activity.state
                     };
-                    self.activity_times
-                        .get(&(self.hosts[index].id, id.to_owned()))
-                        .filter(|t| {
-                            t.epoch == self.hosts[index].model.activity_epoch && t.state == state
-                        })
-                        .map(|t| t.age)
-                        .unwrap_or_else(|| {
-                            tab_age(&self.hosts[index].model, session, id, state, now)
-                        })
+                    self.tab_clock(index, session, id, state, now)
                         .map(|age| elapsed(age, state, now))
                 },
             });

@@ -185,6 +185,16 @@ pub fn setting(label: &str, detail: &str, control: El) -> El {
         .child(control)
 }
 
+/// Let a wide control drop below the words when they would get less than
+/// 160 pt. Both layouts keep the control on the card's trailing inset.
+pub fn setting_wide(label: &str, detail: &str, control: El) -> El {
+    let words = words(label, detail).w(160.);
+    let frame = row_frame(!detail.is_empty()).flex_wrap().gaps(4.5, 16.);
+    super::settings_nav::row(label, detail, frame)
+        .child(words)
+        .child(row().grow(1.).justify_end().py(3.5).child(control))
+}
+
 /// A read-only value in a row's trailing slot.
 pub fn value(value: impl Into<String>) -> El {
     text(value.into())

@@ -414,6 +414,39 @@ fn the_empty_workspace_names_the_switchers_key_only_while_it_has_one() {
     ));
     rebind(&mut rt, json!([{"keys":"ctrl+k","action":null}]));
     assert!(shown(&rt, "Select a session in the sidebar."));
+    rt.update(|s, _| s.set_tab_position(rex_rune::settings::TabPosition::ByState));
+    rebind(
+        &mut rt,
+        json!([{"keys":"ctrl+k","action":null},{"keys":"ctrl+j","action":"session.switch"}]),
+    );
+    assert!(shown(
+        &rt,
+        "Select a terminal in the sidebar or press Ctrl J."
+    ));
+    let chord = KeyEvent {
+        key: Key::Command('j'),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    };
+    rt.key(chord.clone());
+    settle(&mut rt);
+    assert!(matches!(
+        rt.state.panel.as_ref().unwrap().kind,
+        PanelKind::Terminals
+    ));
+    rt.update(|s, tx| {
+        s.close_panel(tx);
+        s.toggle_sidebar();
+    });
+    settle(&mut rt);
+    rt.key(chord);
+    settle(&mut rt);
+    assert!(matches!(
+        rt.state.panel.as_ref().unwrap().kind,
+        PanelKind::Picker(true)
+    ));
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 

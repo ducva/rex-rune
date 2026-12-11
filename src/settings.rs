@@ -78,6 +78,14 @@ pub enum NoticePosition {
     BottomRight,
 }
 
+/// Where this client lists tabs while the sidebar is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabPosition {
+    Top,
+    Sidebar,
+    ByState,
+}
+
 /// The space and decorations around terminal panes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -371,6 +379,9 @@ pub struct Settings {
     pub window_size: Option<[f32; 2]>,
     pub interface: interface::InterfaceConfig,
     pub vertical_tabs: bool,
+    /// Read the pair through `tab_position`. Older clients see Sidebar.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tabs_by_state: bool,
     pub pane_density: PaneDensity,
     pub pane_header: PaneHeader,
     pub pane_padding: f32,
@@ -531,6 +542,7 @@ impl Default for Settings {
             window_size: None,
             interface: interface::InterfaceConfig::default(),
             vertical_tabs: false,
+            tabs_by_state: false,
             pane_density: PaneDensity::default(),
             pane_header: PaneHeader::default(),
             pane_padding: 8.,
@@ -571,6 +583,19 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn tab_position(&self) -> TabPosition {
+        match (self.vertical_tabs, self.tabs_by_state) {
+            (false, _) => TabPosition::Top,
+            (true, false) => TabPosition::Sidebar,
+            (true, true) => TabPosition::ByState,
+        }
+    }
+
+    pub fn set_tab_position(&mut self, position: TabPosition) {
+        self.vertical_tabs = position != TabPosition::Top;
+        self.tabs_by_state = position == TabPosition::ByState;
+    }
+
     pub fn client_label(&self) -> String {
         self.client_label
             .as_deref()
@@ -994,6 +1019,20 @@ fn merge_settings(
         }
     }
     merge_object(disk, &base, &next);
+    // One choice in two keys. Otherwise a window picking Sidebar from Top
+    // could keep another window's By state bit (absent in both base and next).
+    const TAB_POSITION: [&str; 2] = ["vertical_tabs", "tabs_by_state"];
+    if TAB_POSITION
+        .iter()
+        .any(|key| base.get(*key) != next.get(*key))
+    {
+        for key in TAB_POSITION {
+            match next.remove(key) {
+                Some(value) => disk.insert(key.to_owned(), value),
+                None => disk.remove(key),
+            };
+        }
+    }
     if pins_touched {
         normalize_disk_pins(disk);
     }
@@ -1522,6 +1561,7 @@ mod tests {
         assert!(!old.generated_titles);
         assert_eq!(old.font_size, 17.);
         assert!(old.vertical_tabs);
+        assert_eq!(old.tab_position(), TabPosition::Sidebar);
         for generated_titles in [true, false] {
             let settings = Settings {
                 generated_titles,
@@ -1532,6 +1572,52 @@ mod tests {
             let back: Settings = serde_json::from_value(saved).unwrap();
             assert_eq!(back.generated_titles, generated_titles);
         }
+    }
+
+    #[test]
+    fn tab_position_round_trips_and_older_clients_see_sidebar() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.tab_position(), TabPosition::Top);
+        for position in [TabPosition::ByState, TabPosition::Sidebar, TabPosition::Top] {
+            settings.set_tab_position(position);
+            let saved = serde_json::to_value(&settings).unwrap();
+            assert_eq!(saved["vertical_tabs"], position != TabPosition::Top);
+            assert_eq!(
+                saved.get("tabs_by_state"),
+                (position == TabPosition::ByState).then_some(&Value::Bool(true))
+            );
+            let back: Settings = serde_json::from_value(saved).unwrap();
+            assert_eq!(back.tab_position(), position);
+        }
+        let top: Settings =
+            serde_json::from_str(r#"{"vertical_tabs":false,"tabs_by_state":true}"#).unwrap();
+        assert_eq!(top.tab_position(), TabPosition::Top);
+    }
+
+    #[test]
+    fn a_window_saving_its_tab_position_writes_both_keys_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        Settings::default().save(&path).unwrap();
+        let mut first = Settings::load(&path).unwrap();
+        let mut second = Settings::load(&path).unwrap();
+        first.set_tab_position(TabPosition::ByState);
+        first.save_merged(&path).unwrap();
+        second.set_tab_position(TabPosition::Sidebar);
+        second.save_merged(&path).unwrap();
+        first.font_size = 19.;
+        first.save_merged(&path).unwrap();
+        let back = Settings::load(&path).unwrap();
+        assert_eq!(back.tab_position(), TabPosition::Sidebar);
+        assert_eq!(back.font_size, 19.);
+        first.set_tab_position(TabPosition::Top);
+        first.save_merged(&path).unwrap();
+        second.set_tab_position(TabPosition::ByState);
+        second.save_merged(&path).unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().tab_position(),
+            TabPosition::ByState
+        );
     }
 
     #[test]

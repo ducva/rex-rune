@@ -74,11 +74,30 @@ pub fn default_title(window: &session::Window) -> bool {
 /// What a tab is called: its chosen name, or for a default label, its focused program's
 /// terminal title (or generated program and directory, when preferred).
 pub fn tab_name(model: &HostModel, window: &session::Window, generated: bool) -> String {
-    let label = window.label.as_deref().filter(|l| !l.is_empty());
-    let title = default_title(window)
-        .then(|| focused_block(window).and_then(|b| model.shown_title(b, generated)))
-        .flatten();
-    title.as_deref().or(label).unwrap_or("Terminal").to_owned()
+    tab_name_or(model, window, generated, || {
+        window
+            .label
+            .as_deref()
+            .filter(|l| !l.is_empty())
+            .unwrap_or("Terminal")
+            .to_owned()
+    })
+}
+
+/// The global inventory can give an untitled shell a name from its session.
+pub(super) fn tab_name_or(
+    model: &HostModel,
+    window: &session::Window,
+    generated: bool,
+    fallback: impl FnOnce() -> String,
+) -> String {
+    if !default_title(window) {
+        return window.label.clone().expect("explicit tab label");
+    }
+    focused_block(window)
+        .and_then(|b| model.shown_title(b, generated))
+        .map(Cow::into_owned)
+        .unwrap_or_else(fallback)
 }
 
 /// What a pane is called: its server label, or while that is still the default its terminal

@@ -116,6 +116,42 @@ fn stock_shape_then_right_and_down_workspace_splits() {
 }
 
 #[test]
+fn by_state_focuses_an_existing_split_and_marks_only_the_keyboard_slot() {
+    let (mut rt, rx) = fixture_at(true, (1024., 900.));
+    rt.update(|s, tx| {
+        s.split_workspace(SplitAxis::Horizontal, tx);
+        s.set_tab_position(rex_rune::settings::TabPosition::ByState);
+    });
+    frames(&mut rt);
+    assert!(has(&rt, "workspaces-header"));
+    let rows = rt.state.terminals_by_state(std::time::Instant::now());
+    assert_eq!(rows.iter().filter(|t| t.focused).count(), 1);
+    let other = rows.iter().find(|t| !t.focused).unwrap();
+    let host = other.tab.host;
+    let key = other.key();
+    for r in &rx {
+        r.try_iter().count();
+    }
+    click(&mut rt, &key);
+    assert!(rt.state.slots.has_siblings());
+    assert_eq!(rt.state.active, host);
+    let rows = rt.state.terminals_by_state(std::time::Instant::now());
+    assert_eq!(
+        rows.iter()
+            .filter(|t| t.focused)
+            .map(|t| t.key())
+            .collect::<Vec<_>>(),
+        [key]
+    );
+    for r in &rx {
+        assert!(
+            !r.try_iter()
+                .any(|c| matches!(c, HostCommand::Navigate { .. }))
+        );
+    }
+}
+
+#[test]
 fn collision_and_edge_focus_only_move_the_local_slot() {
     let (mut rt, rx) = fixture();
     rt.update(|s, tx| s.split_workspace(SplitAxis::Horizontal, tx));

@@ -526,6 +526,43 @@ fn a_choice_without_settings_behind_it_closes_and_ignores_a_stale_index() {
 }
 
 #[test]
+fn by_state_is_searchable_and_opens_the_rail_even_at_minimum_width() {
+    for size in [(640., 480.), (1024., 700.)] {
+        let mut rt = settings_at(SettingsSection::Interface, 1., size);
+        rt.update(|s, _| {
+            s.settings_nav.search.text = "by state".into();
+            s.settings_search_changed();
+        });
+        let hit = rt
+            .state
+            .settings_nav
+            .hits()
+            .iter()
+            .position(|h| h.label == "Tab position")
+            .unwrap();
+        rt.update(|s, tx| s.open_settings_hit(hit, tx));
+        rt.update(|_, tx| tx.scroll_center("tab-position"));
+        settle(&mut rt);
+        let [x, y, w, h] = rect(&rt, "tab-position");
+        assert!(x > 0. && x + w <= size.0 && y > 0. && y + h <= size.1);
+        let density = rect(&rt, "pane-density");
+        assert!(close(x + w, density[0] + density[2]));
+        let segment = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "radio" && e.label.as_deref() == Some("By state"))
+            .unwrap()
+            .rect;
+        assert!(close(segment[0] + segment[2], x + w) && segment[2] >= 110.);
+        rt.pointer_down(segment[0] + 10., y + 12.);
+        rt.pointer_up(segment[0] + 10., y + 12.);
+        settle(&mut rt);
+        assert!(rt.state.by_state());
+        assert!(relaunch(&rt.state).by_state());
+    }
+}
+
+#[test]
 fn disclosure_rows_and_segments_work_from_the_keyboard() {
     let mut rt = settings_at(SettingsSection::Terminal, 1., (1440., 1000.));
     press(&mut rt, Key::Tab); // Close
@@ -558,8 +595,8 @@ fn disclosure_rows_and_segments_work_from_the_keyboard() {
     let density = rect(&rt, "pane-density");
     let tabs = rect(&rt, "tab-position");
     assert!(
-        close(density[0], tabs[0]) && close(density[2], tabs[2]),
-        "segmented controls share both edges: {density:?} {tabs:?}"
+        close(density[0] + density[2], tabs[0] + tabs[2]) && close(density[2] / 2., tabs[2] / 3.),
+        "same trailing edge and segment width: {density:?} {tabs:?}"
     );
     assert!(!rt.state.settings.vertical_tabs);
     // Panes includes two fading switches; the following group may now be below the fold.

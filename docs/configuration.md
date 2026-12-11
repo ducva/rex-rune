@@ -58,7 +58,7 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
   host and session per host, whether the sidebar is open and its width, and the
   last non-maximized window size in points (`window_size`, saved after resizing
   settles for one second);
-- tab position (`vertical_tabs`), pane density (`pane_density`: `"compact"` or
+- tab position (`vertical_tabs` and `tabs_by_state`), pane density (`pane_density`: `"compact"` or
   `"comfortable"`, the default), pane headers (`pane_header`: `"auto"`, the
   default, `"always"`, `"on_hover"` or `"hidden"`; an unknown value is Auto),
   horizontal pane padding (`pane_padding`: 0–32 pt, default 8 pt) and optional
@@ -332,6 +332,27 @@ attached, it reads their layouts with read-only `session.view` requests, one at 
 time, for expanded hosts while the sidebar shows tabs; it never attaches them or
 opens their terminals, and a failed read is retried after 1, 5 and then every 30
 seconds. **Top** keeps tabs in the toolbar.
+
+**Tab position → By state** opens the sidebar and groups tabs across connected
+machines. Each tab appears once, even with several panes. Look under **Needs you**
+for questions, errors or a bell you missed. **Idle**, **Running**, **Paused** and
+**Done** follow. The newest known state comes first in each group. Running shows
+three rows plus the current tab if it falls outside those three. **Show all** lasts
+for this window. A brief gap between jobs keeps a tab in Running for two seconds.
+Muting a tab or switching off Activity in tabs puts it in Idle without its report.
+
+The host filter applies to the list and to **Machines** below it. The current
+machine always stays visible. **Find a terminal** searches all connected machines,
+including hidden ones. It matches a tab's name, machine or displayed message,
+never the terminal's contents. The list fills in as the usual activity sweep
+reads layouts. It requests no extra metadata: a tab without a useful name or
+cached title shows its session name and tab number.
+
+Closing the sidebar brings back the toolbar tabs and session search. Commands
+offers **List tabs by state** and **List tabs by session** to switch between the
+two sidebar layouts. By state saves `vertical_tabs: true` and `tabs_by_state: true`,
+so older clients show Sidebar. The second key is absent for Top and Sidebar.
+See [behavior and checks](parity-2026-11/terminals-by-state.md).
 
 **Number tabs** in Interface → Sidebar and tabs is off by default
 (`interface.tab_numbers`; the key is written only while it is `true`). When on,

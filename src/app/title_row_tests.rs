@@ -260,6 +260,33 @@ fn leaving_full_screen_is_seen_when_only_the_traffic_lights_move() {
 }
 
 #[test]
+fn by_state_keeps_the_title_button_for_sessions_and_the_shortcut_for_terminals() {
+    let (mut rt, _rx) = unified(&["single", "split"]);
+    rt.update(|s, _| s.set_tab_position(rex_rune::settings::TabPosition::ByState));
+    settle(&mut rt);
+    let help = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("identity"))
+        .unwrap()
+        .help
+        .unwrap();
+    assert!(help.ends_with("Switch session"), "{help}");
+    click(&mut rt, "identity");
+    assert!(matches!(
+        rt.state.panel.as_ref().unwrap().kind,
+        PanelKind::Picker(true)
+    ));
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    click(&mut rt, "session-search");
+    assert!(matches!(
+        rt.state.panel.as_ref().unwrap().kind,
+        PanelKind::Terminals
+    ));
+}
+
+#[test]
 fn switch_session_opens_under_the_session_button() {
     let (mut rt, _rx) = unified(&["single"]);
     rt.update(|s, _| s.picker(true));

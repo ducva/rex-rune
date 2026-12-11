@@ -19,8 +19,9 @@ use rex_rune::{
     layout::{Divider, shell_layout},
     platform::local::{default_socket_endpoint, env_endpoint},
     settings::{
-        Host, HostFilter, NoticePosition, Settings, TerminalThemeChoice, endpoint_label,
-        interface::CloseConfirm, local_host_label, terminal::OptionSides, validate_host,
+        Host, HostFilter, NoticePosition, Settings, TabPosition, TerminalThemeChoice,
+        endpoint_label, interface::CloseConfirm, local_host_label, terminal::OptionSides,
+        validate_host,
     },
     terminal_theme::{TerminalTheme, ThemeDirs, ThemeInfo},
 };
@@ -233,6 +234,7 @@ pub struct Workspace {
     /// Each tab's folded activity state when last synced.
     pub tab_states: TabStates,
     pub activity_times: HashMap<(HostId, String), super::activity_list::TabTime>,
+    pub terminal_list: super::terminal_list::List,
     /// Tabs whose programs finished while the user wasn't looking; they show "Done".
     pub unseen_done: HashSet<(HostId, String)>,
     /// Tabs whose programs rang the bell while the user wasn't looking; they show "Bell".
@@ -480,6 +482,7 @@ impl Workspace {
             settings_nav: Default::default(),
             tab_states: HashMap::new(),
             activity_times: HashMap::new(),
+            terminal_list: Default::default(),
             unseen_done: HashSet::new(),
             unseen_bells: HashSet::new(),
             activity_epochs: HashMap::new(),
@@ -1652,7 +1655,9 @@ impl Workspace {
     /// Ask each host for the views of the sessions whose tabs the sidebar lists: those of
     /// expanded hosts, while the sidebar is open with Sidebar tab position.
     pub fn sync_prefetch(&mut self) {
-        let listing = self.sidebar_tabs();
+        // By state projects the status sweep as it arrives. Only the session
+        // tree asks the worker to prefetch particular layouts.
+        let listing = self.sidebar_tabs() && !self.by_state();
         for index in 0..self.hosts.len() {
             let wanted: HashSet<String> = if listing
                 && !self.settings.hosts[index].collapsed
@@ -1947,10 +1952,13 @@ impl Workspace {
         );
     }
 
-    /// Tabs are listed in the sidebar instead of the toolbar: Sidebar tab position, and
-    /// only while the sidebar is open.
+    /// Both sidebar positions return tabs to the toolbar when the sidebar closes.
     pub fn sidebar_tabs(&self) -> bool {
         self.settings.vertical_tabs && self.sidebar.is_open()
+    }
+
+    pub fn by_state(&self) -> bool {
+        self.sidebar.is_open() && self.settings.tab_position() == TabPosition::ByState
     }
 
     /// Whether the sidebar lists saved host `index` under the current host filter. The active
@@ -2034,10 +2042,19 @@ impl Workspace {
         }
     }
 
+    #[cfg(test)]
     pub fn set_vertical_tabs(&mut self, vertical: bool) {
+        self.set_tab_position(if vertical {
+            TabPosition::Sidebar
+        } else {
+            TabPosition::Top
+        });
+    }
+
+    pub fn set_tab_position(&mut self, position: TabPosition) {
         self.cancel_rearrange();
-        self.settings.vertical_tabs = vertical;
-        if vertical {
+        self.settings.set_tab_position(position);
+        if position != TabPosition::Top {
             self.sidebar.set_open(true);
         }
         self.save();
@@ -3103,9 +3120,13 @@ impl Workspace {
         } else {
             None
         };
+        let finder = matches!(panel.kind, PanelKind::Terminals);
         self.panel = Some(panel);
         let entries = self.entries();
-        if let Some(first) = entries.iter().position(|e| e.enabled) {
+        let current = finder
+            .then(|| entries.iter().position(|e| e.current))
+            .flatten();
+        if let Some(first) = current.or_else(|| entries.iter().position(|e| e.enabled)) {
             if self.session_inspector_open() {
                 self.select_row(first);
             } else {
@@ -3118,6 +3139,7 @@ impl Workspace {
                 let panel = self.panel.as_mut().unwrap();
                 panel.selected = first;
                 panel.row = row;
+                panel.reveal |= finder;
             }
         }
         self.refresh_session_inspector_watches();
@@ -3235,7 +3257,11 @@ impl Workspace {
 
     pub fn navigate_panel(&mut self, delta: isize) {
         let entries = self.entries();
-        if self.session_inspector_open()
+        if (self.session_inspector_open()
+            || self
+                .panel
+                .as_ref()
+                .is_some_and(|p| matches!(p.kind, PanelKind::Terminals)))
             && let Some((_, id)) = self.panel.as_ref().and_then(|p| p.row.as_ref())
             && !entries.iter().any(|e| e.id.as_deref() == Some(id))
         {
@@ -3280,6 +3306,11 @@ impl Workspace {
         };
         let selected = panel.selected;
         let Some((index, row)) = panel.row.clone() else {
+            // The finder can open or receive a query before the first matching
+            // tab arrives. Remember it before a later wake can replace it.
+            if matches!(panel.kind, PanelKind::Terminals) {
+                self.select_row(0);
+            }
             return;
         };
         if index != selected {
@@ -3335,6 +3366,7 @@ impl Workspace {
             Some((index, row)) if *index == panel.selected => entries
                 .iter()
                 .position(|entry| entry.id.as_deref() == Some(row.as_str())),
+            _ if matches!(panel.kind, PanelKind::Terminals) => None,
             _ => Some(panel.selected),
         }
     }

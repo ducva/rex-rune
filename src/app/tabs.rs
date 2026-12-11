@@ -160,8 +160,8 @@ impl Workspace {
         self.current_tab(self.model().window()?.window_id.as_deref()?)
     }
 
-    /// The toolbar element of the tab on screen (its pill or its pin) and its place in the
-    /// order, so the toolbar reveals it again after it moves.
+    /// Reveal the tab on screen after navigation. In By state the full identity
+    /// matters: two machines can have tabs with the same window ID.
     pub fn active_tab_place(&self) -> Option<(String, usize)> {
         let model = self.model();
         let view = model.view()?;
@@ -171,6 +171,10 @@ impl Workspace {
         } else {
             model.active_window_id(session)?.to_owned()
         };
+        if self.by_state() {
+            let key = super::terminals::terminal_key(self.hosts[self.active].id, session, &id);
+            return Some((key, 0));
+        }
         if let Some(position) = self.shown_pin_index(self.active, session, &id) {
             return Some((format!("pinned-tab:{position}"), position));
         }
@@ -387,7 +391,7 @@ impl Workspace {
             .tab_order(target)
             .map_or((0, 0), |(place, order)| (place, order.len()));
         // The menu is the tab's own, so its rows needn't say "tab" to fit their shortcuts.
-        let (left, right) = if self.sidebar_tabs() {
+        let (left, right) = if self.sidebar_tabs() && !self.by_state() {
             ("Move up", "Move down")
         } else {
             ("Move left", "Move right")
@@ -497,7 +501,7 @@ impl Workspace {
     /// Commands' names for the moves: tabs run left to right in the toolbar and top to
     /// bottom in the sidebar.
     fn move_labels(&self) -> (&'static str, &'static str) {
-        if self.sidebar_tabs() {
+        if self.sidebar_tabs() && !self.by_state() {
             ("Move tab up", "Move tab down")
         } else {
             ("Move tab left", "Move tab right")

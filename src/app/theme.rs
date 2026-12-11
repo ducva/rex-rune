@@ -748,6 +748,13 @@ icon!(
     r#"rect x="3" y="4" width="14" height="12" rx="3""#,
     r#"path d="M3 8h14""#
 );
+icon!(
+    BY_STATE,
+    "rex-by-state",
+    r#"path d="M4 5.5h12""#,
+    r#"path d="M4 10h8""#,
+    r#"path d="M4 14.5h4""#
+);
 // A muted tab: a bell with a stroke through it.
 icon!(
     BELL_OFF,

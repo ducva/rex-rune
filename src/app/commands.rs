@@ -25,7 +25,7 @@ use rex_rune::{
         HostCommand, UNDO_CLOSE_DISCONNECTED, UNDO_CLOSE_MIN_API_REVISION, UNDO_CLOSE_REQUIRES_API,
     },
     fuzzy, layers,
-    settings::{PaneDensity, workspaces::MAX_WORKSPACES},
+    settings::{PaneDensity, TabPosition, workspaces::MAX_WORKSPACES},
 };
 use rune::Tx;
 use serde_json::{Value, json};
@@ -194,8 +194,7 @@ impl Group {
 /// itself, or an action of the host's server.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Run {
-    /// List tabs under their sessions in the sidebar, or in the toolbar.
-    TabsInSidebar(bool),
+    TabPosition(TabPosition),
     PaneDensity(PaneDensity),
     CloseApp,
     /// A named action of the host on screen, run there for the session and pane on screen.
@@ -205,7 +204,7 @@ pub enum Run {
 impl Run {
     pub fn run(self, s: &mut Workspace, tx: &mut Tx) {
         match self {
-            Run::TabsInSidebar(sidebar) => s.set_vertical_tabs(sidebar),
+            Run::TabPosition(position) => s.set_tab_position(position),
             Run::PaneDensity(density) => {
                 s.settings.pane_density = density;
                 s.save();
@@ -529,9 +528,18 @@ impl Workspace {
         let model = self.model();
         let host = &self.settings.hosts[self.active].label;
         let elsewhere = self.session_stop_count() > 1;
-        vec![
-            Command::new("session.switch", G, "Switch session…", Intent::Switcher)
-                .keywords("change find go to"),
+        let mut rows = vec![
+            Command::action(
+                "session.switch",
+                G,
+                if self.by_state() {
+                    "Find a terminal…"
+                } else {
+                    "Switch session…"
+                },
+                "session.switch",
+            )
+            .keywords("change find go to"),
             Command::action(
                 super::activity_list::ACTION,
                 G,
@@ -628,7 +636,15 @@ impl Workspace {
                 .enabled(model.connected && self.session_on_screen().is_some())
                 .keywords("kill end")
                 .destructive(),
-        ]
+        ];
+        if self.by_state() {
+            rows.insert(
+                1,
+                Command::new("session.switcher", G, "Switch session…", Intent::Switcher)
+                    .keywords("change find go to"),
+            );
+        }
+        rows
     }
 
     fn tab_commands_group(&self) -> Vec<Command> {
@@ -1139,7 +1155,7 @@ impl Workspace {
 
     fn view_commands(&self) -> Vec<Command> {
         use Group::View as G;
-        let sidebar_tabs = self.settings.vertical_tabs;
+        let position = self.settings.tab_position();
         let compact = self.settings.pane_density == PaneDensity::Compact;
         let zoom = (self.settings.ui_scale * 100.).round() as i32;
         let mut rows = vec![
@@ -1157,14 +1173,33 @@ impl Workspace {
             Command::new(
                 "view.tab_position",
                 G,
-                if sidebar_tabs {
+                if position != TabPosition::Top {
                     "Show tabs in toolbar"
                 } else {
                     "Show tabs in sidebar"
                 },
-                Intent::Command(Run::TabsInSidebar(!sidebar_tabs)),
+                Intent::Command(Run::TabPosition(if position == TabPosition::Top {
+                    TabPosition::Sidebar
+                } else {
+                    TabPosition::Top
+                })),
             )
             .keywords("position vertical top"),
+            Command::new(
+                "view.tabs_by_state",
+                G,
+                if position == TabPosition::ByState {
+                    "List tabs by session"
+                } else {
+                    "List tabs by state"
+                },
+                Intent::Command(Run::TabPosition(if position == TabPosition::ByState {
+                    TabPosition::Sidebar
+                } else {
+                    TabPosition::ByState
+                })),
+            )
+            .keywords("position sidebar terminals sort needs you running done idle"),
             Command::new(
                 "view.pane_density",
                 G,

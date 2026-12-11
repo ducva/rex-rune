@@ -138,7 +138,6 @@ impl Intent {
                 super::slots::workspaces::GOTO,
                 super::slots::workspaces::goto_args(*index),
             ),
-            Self::Switcher => ("session.switch", Value::Null),
             Self::AddHost => ("client.host.add", Value::Null),
             Self::RemoveHost(_) => ("client.host.remove", Value::Null),
             Self::NewSession => ("session.new", Value::Null),
@@ -476,6 +475,7 @@ pub enum PanelKind {
     /// Add to workspace…: a new one or a saved one for this session or tab.
     AddToWorkspace(super::navigation::Visit),
     Activity,
+    Terminals,
     Ports(super::ports::Target),
     ProgramResume(super::program_resume::Target),
     Hosts(String),
@@ -582,6 +582,17 @@ pub struct Panel {
 }
 
 impl Panel {
+    /// A finder row can move between pointer down and release. Give it a
+    /// stable key distinct from the same terminal in the rail.
+    pub fn entry_key(&self, index: usize, id: Option<&str>) -> String {
+        if matches!(self.kind, PanelKind::Terminals)
+            && let Some(id) = id
+        {
+            return format!("entry:{id}");
+        }
+        format!("entry:{index}")
+    }
+
     pub fn new(kind: PanelKind, title: &str, fields: &[(&str, &str, &str)]) -> Self {
         let mut inputs: Vec<TextEdit> = fields
             .iter()
@@ -631,6 +642,7 @@ impl Panel {
                 | PanelKind::WorkspaceRow(_)
                 | PanelKind::AddToWorkspace(_)
                 | PanelKind::Activity
+                | PanelKind::Terminals
                 | PanelKind::Ports(_)
                 | PanelKind::ProgramResume(_)
                 | PanelKind::Hosts(_)
@@ -1113,6 +1125,9 @@ impl Workspace {
         }
         if matches!(panel.kind, PanelKind::Activity) {
             return self.activity_entries(&lower);
+        }
+        if matches!(panel.kind, PanelKind::Terminals) {
+            return self.terminal_entries(&query);
         }
         if matches!(panel.kind, PanelKind::SwitchHost) {
             let rows = (0..self.hosts.len())

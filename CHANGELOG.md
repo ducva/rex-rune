@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Tabs by state ([#276](https://github.com/shuv1337/rex-rune/issues/276)):** Settings → Interface → Tab position → By state groups terminals across connected machines under Needs you, Idle, Running, Paused and Done. While the sidebar is open, Ctrl K (Cmd K on Mac) finds a terminal by name, machine or message, including those hidden by the host filter. Contributed by [@rubas](https://github.com/rubas).
 - **Terminal ligatures ([#328](https://github.com/shuv1337/rex-rune/issues/328)):** Settings → Terminal → Advanced font settings can join programming symbols in supported fonts. **Ligatures** is off by default. Changing Character spacing away from zero suspends ligatures and keeps the saved preference. Style, cursor, selection and find boundaries keep their own cells. Requested by [@errantepiphany](https://github.com/errantepiphany).
 - **Hide toolbar buttons ([#323](https://github.com/shuv1337/rex-rune/issues/323)):** Settings → Interface → Toolbar can hide the sidebar toggle, session selector, Commands, New tab and Settings buttons to make more room for tabs. Tab scrolling, status chips, drag space and the window's own controls stay available. The switch is off by default and applies whenever the toolbar is visible, including on hover and in the macOS title row. Requested by [@xnmp](https://github.com/xnmp).
 

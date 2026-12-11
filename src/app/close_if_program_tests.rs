@@ -150,6 +150,29 @@ fn asks(ws: &Workspace, way: Way) -> bool {
 }
 
 #[test]
+fn by_state_middle_click_checks_the_clicked_tab_for_a_quiet_close() {
+    let (mut ws, rx) = idle(CloseConfirm::IfProgram);
+    busy(&mut ws, "block:b");
+    ws.set_tab_position(rex_rune::settings::TabPosition::ByState);
+    let key = ws
+        .terminals_by_state(std::time::Instant::now())
+        .into_iter()
+        .find(|t| t.tab.id == "single")
+        .unwrap()
+        .key();
+    let mut rt = runtime(ws);
+    for _ in 0..60 {
+        rt.frame(1. / 60.);
+    }
+    let [x, y, w, h] = super::pane_verb_tests::rect(&rt, &key);
+    rt.button_down(x + w / 2., y + h / 2., rune::PointerButton::Middle);
+    rt.button_up(x + w / 2., y + h / 2., rune::PointerButton::Middle);
+    rt.frame(1. / 60.);
+    assert!(rt.state.panel.is_none());
+    assert_eq!(closes(&rx), sent(Way::OtherTabs, QUIET));
+}
+
+#[test]
 fn idle_shells_close_without_asking_and_are_held_for_ten_minutes() {
     for way in WAYS {
         let (mut ws, rx) = idle(CloseConfirm::IfProgram);

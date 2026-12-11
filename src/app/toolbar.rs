@@ -259,10 +259,7 @@ fn identity(s: &Workspace) -> El {
             .gap(9.)
             .center_y()
             .hover(tint(0.08))
-            .help(format!(
-                "{session} · {host} · {}",
-                s.shortcut_help("Switch session", "session.switch")
-            ))
+            .help(format!("{session} · {host} · {}", s.switch_session_help()))
             .on_press(|s: &mut Workspace, tx: &mut Tx| {
                 s.picker(true);
                 tx.blur();

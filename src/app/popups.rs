@@ -257,6 +257,10 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     let commands = matches!(panel.kind, PanelKind::Picker(false));
     let host_filter = matches!(panel.kind, PanelKind::HostFilter);
     let activity = matches!(panel.kind, PanelKind::Activity);
+    let terminals = matches!(panel.kind, PanelKind::Terminals);
+    let coverage = (activity || terminals)
+        .then(|| s.activity_coverage())
+        .filter(|line| !line.is_empty());
     let ports = matches!(panel.kind, PanelKind::Ports(_)).then(|| s.ports_coverage());
     let resume = s
         .program_resume_target()
@@ -342,10 +346,11 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
         top,
     ));
     let entries = s.entries();
+    let selected_terminal = terminals.then(|| s.highlighted_row(&entries)).flatten();
     // A machine already added carries a chip, in a column every row of the list keeps.
     let added_column = discover && entries.iter().any(|e| e.current);
     let name_limit = super::discover::name_limit(width, added_column);
-    let row_height = if activity || inspector {
+    let row_height = if activity || terminals || inspector {
         44.
     } else if commands {
         30.
@@ -387,7 +392,11 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             - directory_extra
             - ports_extra
             - resume_extra
-            - if activity { 28. } else { 0. }
+            - if activity || coverage.is_some() {
+                28.
+            } else {
+                0.
+            }
             - footer_count as f32 * 29.
             - if inspector { 0. } else { 56. })
         .max(60.),
@@ -403,6 +412,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
     let mut footer = col().w_full().gap(1.);
     let surface_id = match panel.kind {
         PanelKind::Activity => "activity",
+        PanelKind::Terminals => "terminals",
         PanelKind::Ports(_) => "ports",
         PanelKind::ProgramResume(_) => "program-resume",
         PanelKind::Picker(true) => "switcher",
@@ -581,10 +591,15 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                         },
                     ))
             });
-            let selected_row = i == panel.selected && enabled;
+            let selected_row = enabled
+                && if terminals {
+                    selected_terminal == Some(i)
+                } else {
+                    i == panel.selected
+                };
             let mut r = list_row(
                 Row {
-                    key: format!("entry:{i}"),
+                    key: panel.entry_key(i, entry.id.as_deref()),
                     surface: surface_id,
                     activity: entry.activity.as_ref(),
                     program: entry.program,
@@ -672,7 +687,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                         })
                         .flatten()
                         .map(|columns| (columns, name_limit)),
-                    hover_select: None,
+                    hover_select: terminals.then_some(Workspace::select_row),
                 },
                 i,
                 move |s: &mut Workspace, tx: &mut Tx| s.perform(action.clone(), tx),
@@ -719,10 +734,14 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             list_rows += 1;
         }
     }
-    if list_rows == 0 {
+    if list_rows == 0 && !(terminals && coverage.is_some()) {
         let empty = match panel.kind {
             PanelKind::Activity if s.query().is_empty() => "Nothing needs you.".into(),
             PanelKind::Activity => "No matching activity.".into(),
+            PanelKind::Terminals if s.query().is_empty() => {
+                "No terminals on connected machines.".into()
+            }
+            PanelKind::Terminals => "No matching terminals.".into(),
             PanelKind::Ports(_) => ports.as_ref().unwrap().empty.into(),
             PanelKind::ProgramResume(_) => resume.as_ref().unwrap().empty.clone(),
             PanelKind::Directory(_) => panel
@@ -854,7 +873,9 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
             ),
         );
     } else if titled {
-        let active_descendant = if inspector {
+        let active_descendant = if terminals {
+            selected_terminal
+        } else if inspector {
             panel
                 .row
                 .as_ref()
@@ -880,7 +901,9 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 .child(
                     TextInput::new(&panel.inputs[0])
                         .placeholder(placeholder)
-                        .active_descendant(active_descendant.map(|i| format!("entry:{i}")))
+                        .active_descendant(active_descendant.map(|i| {
+                            panel.entry_key(i, entries.get(i).and_then(|e| e.id.as_deref()))
+                        }))
                         // A magnifying glass marks search fields only.
                         .leading_icon(if matches!(panel.kind, PanelKind::Directory(_)) {
                             &FOLDER
@@ -907,10 +930,7 @@ pub fn list_popup(s: &Workspace, viewport: [f32; 2]) -> El {
                 .children(activity.then(|| activity_view(s))),
         );
     }
-    if activity
-        && let coverage = s.activity_coverage()
-        && !coverage.is_empty()
-    {
+    if let Some(coverage) = coverage {
         surface = surface.child(
             row()
                 .h(28.)

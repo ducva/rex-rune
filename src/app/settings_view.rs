@@ -6,16 +6,16 @@ use super::{
     dialogs::modal_layer,
     panel::{Intent, SettingsSection},
     settings_kit::{
-        INSET, NAV_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, Segment, button, card, disclosure, footnote,
-        page, row_frame, section, segmented, select_row, select_row_with_notes, setting, stepper,
-        theme_popup, unavailable,
+        INSET, NAV_WIDTH, PANEL_HEIGHT, PANEL_WIDTH, SEGMENT, Segment, button, card, disclosure,
+        footnote, page, row_frame, section, segmented, segmented_fixed, select_row,
+        select_row_with_notes, setting, setting_wide, stepper, theme_popup, unavailable,
     },
     theme::*,
     widgets::{Pill, glyph},
     workspace::Workspace,
 };
 use rex_rune::settings::{
-    NoticePosition, NotificationsConfig, PaneDensity, PaneHeader,
+    NoticePosition, NotificationsConfig, PaneDensity, PaneHeader, TabPosition,
     interface::{CloseConfirm, InterfaceConfig, ToolbarBehavior},
     workspaces::MAX_WORKSPACES,
 };
@@ -326,17 +326,23 @@ fn interface(s: &Workspace) -> El {
                         .build(k)
                         .key("sidebar-switch"),
                 ),
-                setting(
+                setting_wide(
                     "Tab position",
-                    "Sidebar tabs show while the sidebar is open.",
-                    segmented(
+                    "Sidebar and By state show tabs in the toolbar when the sidebar is closed.",
+                    segmented_fixed(
                         "tab-position",
+                        (3. * SEGMENT).min(row_room(s)),
                         &[
                             Segment::new("Top").icon(&TABS_TOP),
                             Segment::new("Sidebar").icon(&SIDEBAR),
+                            Segment::new("By state").icon(&BY_STATE),
                         ],
-                        Some(usize::from(s.settings.vertical_tabs)),
-                        |s, i, _| s.set_vertical_tabs(i == 1),
+                        Some(s.settings.tab_position() as usize),
+                        |s, i, _| {
+                            s.set_tab_position(
+                                [TabPosition::Top, TabPosition::Sidebar, TabPosition::ByState][i],
+                            )
+                        },
                     ),
                 ),
                 setting(
@@ -979,16 +985,25 @@ pub(super) fn body(s: &Workspace, page: super::settings_nav::Page) -> El {
     }
 }
 
+fn widths(window: f32) -> (f32, f32) {
+    let width = PANEL_WIDTH.min(window * 0.92);
+    (width, NAV_WIDTH.min(width * 0.3))
+}
+
+fn row_room(s: &Workspace) -> f32 {
+    let (width, nav_width) = widths(s.viewport[0] / s.ui_scale());
+    width - nav_width - 1. - 2. * (PAGE_INSET + INSET)
+}
+
 /// The dialog's surface: the section list, and the page under its header. The page scrolls
 /// with a fade at whichever edge hides content and a thumb while there is more than fits.
 fn surface(s: &Workspace, viewport: [f32; 2]) -> El {
     let section = s.settings_page();
     let body = super::settings_nav::draw(s, section);
-    let width = PANEL_WIDTH.min(viewport[0] * 0.92);
+    let (width, nav_width) = widths(viewport[0]);
     // Under the toolbar, which stays whole above it, with a margin at both ends.
     let height = PANEL_HEIGHT
         .min((viewport[1] - super::toolbar_reveal::row_height(s) - 2. * CLEARANCE).max(0.));
-    let nav_width = NAV_WIDTH.min(width * 0.3);
     let pinned = (section == SettingsSection::Shortcuts)
         .then(|| super::shortcuts_page::filter_field(s, PAGE_INSET));
     let above = HEADER

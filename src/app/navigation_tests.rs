@@ -296,23 +296,31 @@ fn a_session_read_only_for_activity_is_one_stop_until_it_is_opened_or_listed() {
     std::fs::remove_file(&rt.state.settings_path).ok();
 
     // With tabs listed in the sidebar its tabs are listed, so they are stops as before.
-    let (mut ws, _rx) = tabbed_workspace("split");
-    let mut view = ws.hosts[0].model.views["s"].clone();
-    view.session_id = Some("background".into());
-    let model = &mut ws.hosts[0].model;
-    model.sessions.push(session("background"));
-    model.views.insert("background".into(), view);
-    model.background_views.insert("background".into());
-    ws.settings.vertical_tabs = true;
-    if !ws.sidebar.is_open() {
-        ws.sidebar.toggle();
+    use rex_rune::settings::TabPosition::{ByState, Sidebar};
+    for (position, collapsed, listed) in [
+        (Sidebar, false, true),
+        (Sidebar, true, false),
+        (ByState, true, true),
+    ] {
+        let (mut ws, _rx) = tabbed_workspace("split");
+        let mut view = ws.hosts[0].model.views["s"].clone();
+        view.session_id = Some("background".into());
+        let model = &mut ws.hosts[0].model;
+        model.sessions.push(session("background"));
+        model.views.insert("background".into(), view);
+        model.background_views.insert("background".into());
+        ws.settings.hosts[0].collapsed = collapsed;
+        ws.set_tab_position(position);
+        let mut rt = runtime(ws);
+        cycle(&mut rt, false);
+        let p = rt.state.navigation.pending.as_ref().unwrap().visit.clone();
+        assert_eq!(p.session, "background");
+        assert_eq!(
+            p.window.is_some(),
+            listed,
+            "{position:?}, collapsed: {collapsed}"
+        );
     }
-    let mut rt = runtime(ws);
-    cycle(&mut rt, false);
-    let p = rt.state.navigation.pending.as_ref().unwrap().visit.clone();
-    assert_eq!(p.session, "background");
-    assert!(p.window.is_some(), "listed tabs are stops");
-    std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
 #[test]

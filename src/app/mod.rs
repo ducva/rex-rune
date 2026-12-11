@@ -71,7 +71,9 @@ mod stats;
 mod tab_icons;
 mod tabs;
 mod term;
+mod terminal_list;
 mod terminal_page;
+mod terminals;
 mod theme;
 mod title_row;
 mod titles;
@@ -323,6 +325,10 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     if let Some(delay) = next_activity {
         tx.wake_after(delay);
     }
+    let (terminals_changed, next_terminal) = s.poll_terminal_list(now);
+    if let Some(delay) = next_terminal {
+        tx.wake_after(delay);
+    }
     let (server_changed, next_server) = s.refresh_server_at(now);
     if let Some(delay) = next_server {
         tx.wake_after(delay);
@@ -344,13 +350,17 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || focus_history_changed
         || toolbar_changed
         || activity_changed
+        || terminals_changed
         || server_changed
         || appearance_changed;
     changed |= s.sync_rearrange() | s.end_switcher_drag_outside(tx);
     if let Some(panel) = &mut s.panel
         && std::mem::take(&mut panel.reveal)
     {
-        tx.scroll_into_view(format!("entry:{}", panel.selected));
+        tx.scroll_into_view(panel.entry_key(
+            panel.selected,
+            panel.row.as_ref().map(|(_, id)| id.as_str()),
+        ));
         changed = true;
     }
     // Reveal the active tab after selection, resize, sidebar and window-button changes, and
