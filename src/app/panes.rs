@@ -205,6 +205,21 @@ fn header(
             .help_when_truncated(label)
             .shrink(),
     );
+    // The whole directory the pane's foreground program is in, after its name, when Pane
+    // header directory asks for it and the server has said. It truncates with the name and
+    // never pushes the buttons out.
+    let h = match pane_directory(s, cx.model, block) {
+        Some(cwd) => h.child(
+            text(cwd.clone())
+                .key(format!("pane-cwd:{block}"))
+                .font(mono(11.))
+                .color(rgb(muted()).alpha(fade))
+                .truncate()
+                .help_when_truncated(cwd)
+                .shrink(),
+        ),
+        None => h,
+    };
     let h = match chip {
         Some(chip) => h.child(chip),
         None => h,
@@ -235,6 +250,20 @@ fn header(
         width,
         (focused, faded),
     ))
+}
+
+/// The directory a pane header shows after the name, as Pane header directory chooses.
+pub(super) fn pane_directory(
+    s: &Workspace,
+    model: &rex_rune::connection::HostModel,
+    block: &str,
+) -> Option<String> {
+    use rex_rune::settings::interface::PaneHeaderDirectory;
+    match s.settings.interface.pane_header_directory {
+        PaneHeaderDirectory::Off => None,
+        PaneHeaderDirectory::Full => model.full_directory_of(block, false),
+        PaneHeaderDirectory::Home => model.full_directory_of(block, true),
+    }
 }
 
 fn pane_name_in(s: &Workspace, cx: SlotCtx<'_>, window: &Window, block: &str) -> String {

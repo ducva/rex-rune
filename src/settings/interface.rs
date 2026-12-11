@@ -24,6 +24,26 @@ pub enum TabIconColor {
     Never,
 }
 
+/// Whether a pane's header shows its foreground program's directory after its name.
+/// Unknown future values show nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneHeaderDirectory {
+    /// The absolute path, as the server reports it.
+    Full,
+    /// The whole path with the home directory as `~`.
+    Home,
+    #[default]
+    #[serde(other)]
+    Off,
+}
+
+impl PaneHeaderDirectory {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Whether closing asks first. Unknown future values keep the existing behavior.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +96,9 @@ pub struct InterfaceConfig {
     /// Moving the pointer into another pane of the tab on screen focuses it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub focus_follows_mouse: bool,
+    /// The directory a pane header shows after the pane's name.
+    #[serde(skip_serializing_if = "PaneHeaderDirectory::is_default")]
+    pub pane_header_directory: PaneHeaderDirectory,
 }
 
 fn hide_toolbar_buttons<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -104,6 +127,7 @@ impl Default for InterfaceConfig {
             fade_pane_headers_in_inactive_window: false,
             fade_inactive_panes: false,
             focus_follows_mouse: false,
+            pane_header_directory: PaneHeaderDirectory::default(),
         }
     }
 }
@@ -343,6 +367,35 @@ mod tests {
             let back = Settings::load(&path).unwrap();
             assert_eq!(back.interface, settings.interface);
             assert!(back.vertical_tabs);
+        }
+    }
+
+    #[test]
+    fn pane_header_directory_default_off_and_roundtrip() {
+        for value in [
+            json!({}),
+            json!({"interface": {}}),
+            json!({"interface": {"pane_header_directory": "off"}}),
+            json!({"interface": {"pane_header_directory": "someday"}}),
+        ] {
+            let settings: Settings = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                settings.interface.pane_header_directory,
+                PaneHeaderDirectory::Off
+            );
+        }
+        let encoded = serde_json::to_value(Settings::default()).unwrap();
+        assert!(encoded["interface"].get("pane_header_directory").is_none());
+        for (choice, word) in [
+            (PaneHeaderDirectory::Full, "full"),
+            (PaneHeaderDirectory::Home, "home"),
+        ] {
+            let mut settings = Settings::default();
+            settings.interface.pane_header_directory = choice;
+            let encoded = serde_json::to_value(&settings).unwrap();
+            assert_eq!(encoded["interface"]["pane_header_directory"], word);
+            let back: Settings = serde_json::from_value(encoded).unwrap();
+            assert_eq!(back.interface.pane_header_directory, choice);
         }
     }
 
