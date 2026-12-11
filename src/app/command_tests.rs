@@ -114,6 +114,7 @@ const IDS: &[&str] = &[
     "host.remove",
     "view.sidebar",
     "view.sidebar_activity",
+    "view.files_sidebar",
     "view.tab_position",
     "view.tabs_by_state",
     "view.pane_density",
@@ -426,7 +427,7 @@ fn a_search_is_one_list_with_the_best_match_first() {
     search(&mut ws, "quit");
     assert_eq!(labels(&ws), ["Close app"]);
     search(&mut ws, "view");
-    assert_eq!(labels(&ws).len(), 16, "every View command");
+    assert_eq!(labels(&ws).len(), 17, "every View command");
     assert!(labels(&ws).iter().any(|l| l == "Show activity in sidebar"));
     // A shortcut is found as typed, not by its letters.
     search(&mut ws, "ctrl shift d");

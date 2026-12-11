@@ -19,6 +19,7 @@ mod downloads;
 mod downloads_view;
 mod drag;
 pub mod exit;
+mod files_sidebar;
 mod find;
 mod first_run;
 mod floating;
@@ -170,6 +171,11 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
     // Device pixels per point, so terminal box drawing lands on whole pixels.
     let mut toasts = dialogs::toasts(s, viewport);
     body = body.child(panes::area(s, cx.env().scale * scale, &mut toasts));
+    if s.files_sidebar.is_open() {
+        body = body
+            .child(files_sidebar::edge(s))
+            .child(files_sidebar::sidebar(s, cx).pt(toolbar_reveal::top_margin(s)));
+    }
     // A floating window only: one that is maximized, full screen or tiled against an edge
     // stays square, as does one whose corners the desktop would show as black.
     let rounded = s.rounds_window()
@@ -436,6 +442,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         tx.animated();
     }
     let cursor_changed = s.poll_cursor_blink(clock, tx);
+    let files_changed = s.sync_files_sidebar();
     let mut changed = s.poll_navigation(now, tx)
         || remote_changed
         || updates_changed
@@ -445,6 +452,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || link_changed
         || cursor_changed
         || toolbar_changed
+        || files_changed
         || activity_changed
         || terminals_changed
         || server_changed

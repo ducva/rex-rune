@@ -1271,6 +1271,17 @@ impl Workspace {
                 actions::SIDEBAR_ACTIVITY_TOGGLE,
             )
             .keywords("toggle activity eye by state panes"),
+            Command::action(
+                "view.files_sidebar",
+                G,
+                if self.files_sidebar.is_open() {
+                    "Hide files sidebar"
+                } else {
+                    "Show files sidebar"
+                },
+                "client.files_sidebar.toggle",
+            )
+            .keywords("toggle files directory explorer right"),
             Command::new(
                 "view.tab_position",
                 G,
