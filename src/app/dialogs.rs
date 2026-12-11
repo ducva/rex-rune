@@ -374,6 +374,18 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> Option<El> {
             "Cancel",
             "Delete",
         ),
+        PanelKind::DeleteFile {
+            name, directory, ..
+        } => confirm_with(
+            &panel.title,
+            &if *directory {
+                format!("Move folder “{name}” and its contents to the Trash (or delete it)?")
+            } else {
+                format!("Move “{name}” to the Trash (or delete it)?")
+            },
+            "Cancel",
+            "Delete",
+        ),
         PanelKind::ResetShortcuts => confirm_with(
             &panel.title,
             &s.reset_shortcuts_words(),

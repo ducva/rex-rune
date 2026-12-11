@@ -98,7 +98,7 @@ fn shortfall(s: &Workspace) -> f32 {
     if window_controls::reserve(s) <= 0. && !s.multi_server_enabled() {
         return 0.;
     }
-    over(s, split_fits(s))
+    over(s, split_fits(s), false)
 }
 
 /// What the identity chip and the mode chip can give up between them.
@@ -115,13 +115,20 @@ fn give(s: &Workspace) -> f32 {
 /// and live chips already take all the bar can give: then it is left to Commands and its
 /// shortcut, as no other button leaves the window for it.
 fn split_fits(s: &Workspace) -> bool {
-    s.multi_server_enabled() && over(s, true) <= give(s)
+    s.multi_server_enabled() && over(s, true, false) <= give(s)
 }
 
-/// The bar's floors past the window, with or without Split workspace.
+/// The Files sidebar button is drawn above the 640 pt minimum bar width when the bar has room
+/// without squeezing window controls or live chips; on the narrowest windows it stays reachable
+/// from Commands and its shortcut.
+fn files_fits(s: &Workspace) -> bool {
+    s.bar_room() > SMALLEST_BAR && over(s, split_fits(s), true) <= 0.
+}
+
+/// The bar's floors past the window, with or without Split workspace and the Files button.
 ///
 /// The parts are `toolbar`'s children in order; an absent one takes neither width nor gap.
-fn over(s: &Workspace, split: bool) -> f32 {
+fn over(s: &Workspace, split: bool, files: bool) -> f32 {
     let sequence = s.settings.terminal.key_sequence_hints
         && s.bindings.pending_label(s.effective_keymap()).is_some();
     let download = super::downloads_view::chip_label(s).map(|chip| {
@@ -131,6 +138,7 @@ fn over(s: &Workspace, split: bool) -> f32 {
             DOWNLOAD_CHIP_FULL
         }
     });
+    let right_buttons = 3. + if split { 1. } else { 0. } + if files { 1. } else { 0. };
     let parts = [
         Some(30.),
         Some(IDENTITY_MIN),
@@ -141,7 +149,7 @@ fn over(s: &Workspace, split: bool) -> f32 {
         s.activity_chip_shown().map(|_| ACTIVITY_CHIP),
         download,
         Some(DRAG_SPACE),
-        Some(if split { 4. } else { 3. } * 36.),
+        Some(right_buttons * 36.),
     ];
     let drawn = parts.iter().flatten();
     let gaps = GAP * (drawn.clone().count() - 1) as f32;
@@ -930,6 +938,17 @@ pub fn toolbar(s: &Workspace) -> El {
             row()
                 .center_y()
                 .children(workspace_split(s))
+                .children(files_fits(s).then(|| {
+                    bar_button(
+                        "toggle-files-sidebar",
+                        &SIDEBAR_RIGHT,
+                        "Files",
+                        &s.shortcut_help("Toggle files sidebar", "client.files_sidebar.toggle"),
+                        36.,
+                        s.files_sidebar.is_open(),
+                        |s, tx| s.perform(Intent::FilesSidebar, tx),
+                    )
+                }))
                 .child(bar_button(
                     "commands",
                     &COMMAND,

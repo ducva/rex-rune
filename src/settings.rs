@@ -351,6 +351,18 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn default_sidebar_width() -> f32 {
+    236.
+}
+
+fn is_default_sidebar_width(value: &f32) -> bool {
+    (*value - 236.).abs() < f32::EPSILON
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -366,6 +378,15 @@ pub struct Settings {
     pub sidebar_width: f32,
     /// The sidebar was open when the app last saved, so it opens again at launch.
     pub sidebar_open: bool,
+    /// Width of the right-side Files sidebar in points.
+    #[serde(
+        default = "default_sidebar_width",
+        skip_serializing_if = "is_default_sidebar_width"
+    )]
+    pub files_sidebar_width: f32,
+    /// The right-side Files sidebar was open when the app last saved.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub files_sidebar_open: bool,
     /// The last non-maximized window size in window points, independent of interface zoom.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_size: Option<[f32; 2]>,
@@ -528,6 +549,8 @@ impl Default for Settings {
             sessions: HashMap::new(),
             sidebar_width: 236.,
             sidebar_open: false,
+            files_sidebar_width: 236.,
+            files_sidebar_open: false,
             window_size: None,
             interface: interface::InterfaceConfig::default(),
             vertical_tabs: false,
@@ -722,6 +745,7 @@ impl Settings {
             &endpoints,
         );
         settings.sidebar_width = settings.sidebar_width.clamp(200., 360.);
+        settings.files_sidebar_width = settings.files_sidebar_width.clamp(200., 360.);
         settings.ui_scale = normalize_ui_scale(settings.ui_scale);
         // Import before the first save loses nivox's unknown keybindings field.
         let imported = shortcuts::import_nivox(&value, &shortcuts::Shortcuts::path(path));

@@ -1154,6 +1154,17 @@ impl Workspace {
                 "client.sidebar.toggle",
             )
             .keywords("toggle sessions"),
+            Command::action(
+                "view.files_sidebar",
+                G,
+                if self.files_sidebar.is_open() {
+                    "Hide files sidebar"
+                } else {
+                    "Show files sidebar"
+                },
+                "client.files_sidebar.toggle",
+            )
+            .keywords("toggle files directory explorer right"),
             Command::new(
                 "view.tab_position",
                 G,

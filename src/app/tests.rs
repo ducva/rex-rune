@@ -32,6 +32,8 @@ mod program_resume_tests;
 #[cfg(unix)]
 #[path = "downloads_tests.rs"]
 mod downloads_tests;
+#[path = "files_sidebar_tests.rs"]
+mod files_sidebar_tests;
 #[path = "find_tests.rs"]
 mod find_tests;
 #[path = "floating_tests.rs"]

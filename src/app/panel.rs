@@ -79,6 +79,8 @@ pub enum Intent {
     CloseWindow(String),
     Zoom,
     Sidebar,
+    FilesSidebar,
+    FileAction(super::files_sidebar::FileAction),
     Settings,
     Fonts,
     AddFallback,
@@ -160,6 +162,7 @@ impl Intent {
                 TabAction::Close => ("client.tab.close", Value::Null),
             },
             Self::Sidebar => ("client.sidebar.toggle", Value::Null),
+            Self::FilesSidebar => ("client.files_sidebar.toggle", Value::Null),
             Self::Settings => ("client.settings", Value::Null),
             Self::Pane(_, pane) => match pane {
                 PaneAction::Split(way) => ("pane.split", json!({"direction":way.arg()})),
@@ -391,6 +394,12 @@ pub enum Form {
     RenameWorkspace(String),
     /// The path of a Markdown file on this computer, for the viewer.
     MarkdownFile,
+    /// Create a new folder inside this directory on the local machine.
+    NewFolder(String),
+    /// Create a new empty file inside this directory on the local machine.
+    NewFile(String),
+    /// Rename a file or folder on the local machine.
+    RenameFile(String),
 }
 
 /// The options a Settings `select_row` lists in its popup, and what choosing one does.
@@ -492,6 +501,14 @@ pub enum PanelKind {
     Session,
     /// A sidebar host header's right-click menu.
     Host(usize),
+    /// A Files sidebar right-click menu (for a file, folder, or the current directory).
+    FileMenu(super::files_sidebar::FileMenuTarget),
+    /// Confirm deleting a local file or folder from the Files sidebar.
+    DeleteFile {
+        path: String,
+        name: String,
+        directory: bool,
+    },
     /// A tab's right-click menu; the tab is the panel's `tab`.
     Window,
     Form(Form),
@@ -643,6 +660,7 @@ impl Panel {
                 | PanelKind::Layer
                 | PanelKind::Session
                 | PanelKind::Host(_)
+                | PanelKind::FileMenu(_)
                 | PanelKind::Window
                 | PanelKind::Themes
                 | PanelKind::Fonts(_)
@@ -1200,6 +1218,9 @@ impl Workspace {
         }
         if let PanelKind::Host(host) = panel.kind {
             return self.host_entries(host);
+        }
+        if let PanelKind::FileMenu(target) = &panel.kind {
+            return self.file_menu_entries(target);
         }
         if let (PanelKind::Window, Some(target)) = (&panel.kind, &panel.tab) {
             let mut entries = self.tab_entries(target);

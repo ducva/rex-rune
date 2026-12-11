@@ -265,6 +265,13 @@ pub fn title_row(s: &Workspace) -> El {
             .on_secondary_press(|s: &mut Workspace, _, _| s.open_workspace_split_menu())
         }))
         .child(chrome_button(
+            "toggle-files-sidebar",
+            &SIDEBAR_RIGHT,
+            &s.shortcut_help("Toggle files sidebar", "client.files_sidebar.toggle"),
+            CONTROL,
+            |s, tx| s.perform(Intent::FilesSidebar, tx),
+        ))
+        .child(chrome_button(
             "commands",
             &COMMAND,
             &s.shortcut_help("Commands, sessions and tabs", "client.palette.toggle"),
