@@ -10,6 +10,7 @@
 
 ### Changed
 
+- **Faster tab switching across hosts ([#345](https://github.com/shuv1337/rex-rune/issues/345))** Ctrl+Tab and Ctrl+Shift+Tab skip the 150 ms pause when you cross to a session this connection has already opened. A visit to a named tab now sends one request to confirm it on the server and skips the follow-up view read when nothing changed, saving one network round trip. The terminal draws as soon as it comes back into view. Holding the shortcut across unopened sessions still waits for you to stop before attaching. Reported and contributed by [@kei-prog](https://github.com/kei-prog).
 - **By state** and **Find a terminal** use a cached pane label or reporting app to help identify unnamed tabs, keeping the session and tab number searchable without extra requests ([#342](https://github.com/shuv1337/rex-rune/issues/342)).
 - On touchscreens, tapping a fast-scrolling list (the switcher, Settings, Commands, Activity, the By state rail and Find a terminal) stops it without pressing the row underneath; tap again to choose a row. Rows you can drag, such as the unfiltered switcher's session rows and sidebar rows, still take the tap ([Rune #6327](https://github.com/anomalyco/rune/pull/6327)).
 - Text you select in a text field (the find bar, the Commands filter, rename fields, Settings fields and `rex.ui` prompt fields) can now be dragged: to move it, to copy it with a modifier, or out to another app. Secure fields are excluded ([Rune #6338](https://github.com/anomalyco/rune/pull/6338)).
