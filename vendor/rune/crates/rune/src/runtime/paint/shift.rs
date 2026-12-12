@@ -191,6 +191,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
         && !(info.hover_owner && info.effective_opacity <= 0.001)
         && n.vis.cold.get().is_none_or(|c| c.paint_contain.is_none() && c.mask.is_none() && c.motion_blur.is_none())
+        && n.growth.is_none()
         && !(n.virtual_list() && (rt.paint.row_dy_at(i) != 0.0 || rt.virtual_growth_origin(i) != 0.0))
         && c.scroll_dy_err.is_finite()
         && c.scroll_rigid_err.is_finite()
@@ -482,12 +483,14 @@ pub(super) fn plan(
         return None;
     }
     let next_gliding = pcold.rigid_gliding[0] || pcold.rigid_gliding[1];
+    let next_subpx = (new_eff_x - new_eff_x.round()).abs() >= 1.0 / 256.0
+        || (new_eff_y - new_eff_y.round()).abs() >= 1.0 / 256.0;
     if (sr.flags & HAS_OUTLINE_GLYPH) != 0
-        && (!next_gliding || pcold.rigid_corr != [0.0; 2])
+        && (!rt.text.draws_outline_glides() || !next_gliding || !next_subpx || pcold.rigid_corr != [0.0; 2])
     {
         return None;
     }
-    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && rt.text.draws_outlines() {
+    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && next_subpx && rt.text.draws_outline_glides() {
         return None;
     }
 

@@ -52,7 +52,7 @@ pub(crate) enum KeyboardOwner {
 
 /// Deferred platform first-responder command emitted by Rune and executed on the next run-loop
 /// turn after the frame unwinds.
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResponderCommand {
     /// Give platform first responder to `view`'s first (`Forward`) or last (`Backward`) valid key
@@ -65,7 +65,7 @@ pub(crate) enum ResponderCommand {
 }
 
 /// Inbound focus notification sent from a hosted platform view back to Rune's runtime.
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlatformFocusEvent {
     /// The hosted view accepted first responder for `Enter { view, seq, .. }`.
@@ -75,6 +75,7 @@ pub(crate) enum PlatformFocusEvent {
     Refused { view: NativeViewId, seq: u64 },
     /// The user clicked (or app code moved first responder) directly into a subview of `view`
     /// without Rune initiating `Enter`.
+    #[cfg_attr(all(target_os = "ios", not(test)), allow(dead_code))]
     ClickedIn { view: NativeViewId },
     /// The user tabbed past the last key view (`Forward`) or Shift+Tabbed before the first key
     /// view (`Backward`) inside `view`.
@@ -92,7 +93,7 @@ pub(crate) struct FocusInbox {
 
 impl FocusInbox {
     /// Installs or replaces the callback invoked whenever a new event enters the inbox.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn set_wake(&self, wake: Option<Rc<dyn Fn()>>) {
         *self.wake.borrow_mut() = wake;
     }
@@ -106,8 +107,15 @@ impl FocusInbox {
         }
     }
 
+    /// Whether the inbox has no queued events.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.events.borrow().is_empty()
+    }
+
     /// Drains all queued events in FIFO order.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn take_all(&self) -> Vec<PlatformFocusEvent> {
         let mut events = self.events.borrow_mut();
         if events.is_empty() {
@@ -130,7 +138,7 @@ pub(crate) struct NativeViewFocus {
 
 impl NativeViewFocus {
     /// Current keyboard owner.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
     #[inline]
     pub(crate) const fn owner(&self) -> KeyboardOwner {
         self.owner
@@ -156,7 +164,7 @@ impl NativeViewFocus {
     }
 
     /// Takes the latest pending deferred [`ResponderCommand`], leaving `None`.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
     #[inline]
     pub(crate) fn take_command(&mut self) -> Option<ResponderCommand> {
         self.pending.take()

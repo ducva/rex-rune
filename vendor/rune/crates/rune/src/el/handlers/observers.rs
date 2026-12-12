@@ -11,7 +11,8 @@ use std::rc::Rc;
 
 use crate::el::{
     AnyPressFn, AtBottomFn, DragEndFn, El, FarFromBottomBasis, KeyHandler, LanguagesFn,
-    LayoutHandler, PointerEvent, ScrollSnapFn, SelectionChangeFn, Tx, VisibleRowsFn,
+    LayoutHandler, PointerEvent, ScrollSnapFn, SelectionChangeFn, Tx, VisibleRows,
+    VisibleRowsDetailFn, VisibleRowsFn,
 };
 use crate::input::canvas_input::{
     ButtonFn, GestureArenaFn, GestureArenaSpec, RotateFn, SmartMagnifyFn, TouchFn,
@@ -29,9 +30,18 @@ define_erased_handler! {
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
     /// `(&mut S, Range<usize>) -> bool`.
     ///
-    /// Fits [`El::on_visible_rows_handler`]. Return `true` when the callback changed state the view
-    /// reads (triggering a same-frame rebuild), or `false` when it only updated bookkeeping.
+    /// Fits [`El::on_visible_rows_handler`] and [`El::on_fully_visible_rows_handler`]. Return
+    /// `true` when the callback changed state the view reads (triggering a same-frame rebuild), or
+    /// `false` when it only updated bookkeeping.
     "a" VisibleRowsHandler(VisibleRowsFn): fn(range: Range<usize>) -> bool;
+
+    /// Opaque, cheaply cloneable single-`Rc` handler with signature
+    /// `(&mut S, VisibleRows) -> bool`.
+    ///
+    /// Fits [`El::on_visible_rows_detail_handler`]. Return `true` when the callback changed state
+    /// the view reads (triggering a same-frame rebuild), or `false` when it only updated
+    /// bookkeeping.
+    "a" VisibleRowsDetailHandler(VisibleRowsDetailFn): fn(visible: VisibleRows) -> bool;
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, bool) -> bool`.
     ///
@@ -113,6 +123,14 @@ impl El {
         /// allocation.
         [handlers_tracked(visible_rows)] on_visible_rows_handler(handler: VisibleRowsHandler) => on_visible_rows;
 
+        /// [`El::on_fully_visible_rows`] accepting a pre-erased [`VisibleRowsHandler`] without an
+        /// extra `Rc` allocation.
+        [handlers_tracked(fully_visible_rows)] on_fully_visible_rows_handler(handler: VisibleRowsHandler) => on_fully_visible_rows;
+
+        /// [`El::on_visible_rows_detail`] accepting a pre-erased [`VisibleRowsDetailHandler`] without
+        /// an extra `Rc` allocation.
+        [handlers_tracked(visible_rows_detail)] on_visible_rows_detail_handler(handler: VisibleRowsDetailHandler) => on_visible_rows_detail;
+
         /// [`El::on_at_bottom`] / [`El::on_at_bottom_if`] accepting a pre-erased [`ScrollBoolHandler`]
         /// without an extra `Rc` allocation.
         ///
@@ -166,6 +184,14 @@ impl El {
         /// [`El::on_menu_bar_key`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`
         /// allocation.
         [handlers] on_menu_bar_key_handler(handler: KeyHandler) => menu_bar_key;
+
+        /// [`El::on_menu_shortcut`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`
+        /// allocation.
+        [handlers] on_menu_shortcut_handler(handler: KeyHandler) => menu_shortcut;
+
+        /// [`El::on_menu_shortcut_fallback`] accepting a pre-erased [`KeyHandler`] without an
+        /// extra `Rc` allocation.
+        [handlers] on_menu_shortcut_fallback_handler(handler: KeyHandler) => menu_shortcut_fallback;
 
         /// [`El::on_spellcheck_languages`] accepting a pre-erased [`SpellcheckLanguagesHandler`]
         /// without an extra `Rc` allocation.
@@ -277,6 +303,29 @@ impl El {
         f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
         self.on_menu_bar_key_handler(KeyHandler::new(f))
+    }
+
+    /// Receives window-wide menu shortcut key presses (non-`keys_first` `MenuItem::key_equivalent`)
+    /// when this element is mounted and reachable (not inert or behind an active modal), ahead of
+    /// focused controls, text fields, and `App::on_key`. Ignored on key repeat and during IME
+    /// composition. Unlike [`El::key_layer`], this never scopes `Tab` or blocks popups.
+    #[inline]
+    pub fn on_menu_shortcut<S: 'static>(
+        self,
+        f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.on_menu_shortcut_handler(KeyHandler::new(f))
+    }
+
+    /// Receives window-wide fallback menu shortcut key presses (`MenuItem::keys_first`) when this
+    /// element is mounted and reachable and no focused control, text field, modal, keymap, or
+    /// `App::on_key` consumed the press. Ignored on key repeat and during IME composition.
+    #[inline]
+    pub fn on_menu_shortcut_fallback<S: 'static>(
+        self,
+        f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.on_menu_shortcut_fallback_handler(KeyHandler::new(f))
     }
 
     /// [`El::on_gesture_arena`] accepting a pre-erased [`GestureArenaHandler`] without an extra

@@ -203,6 +203,10 @@ impl AnyHost for Host {
     fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event))) }
     fn has_clipboard_change_hook(&self) -> bool { !self.life.finished() && self.app.has_clipboard_change() }
     fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
+    fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }
+    fn wants_network_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_network_watch() }
+    fn network_status_changed(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) { self.in_turn(|h| h.network_status_changed_in_turn(event_loop, status)) }
+    fn clock_change(&mut self, event_loop: &ActiveEventLoop, kind: crate::ClockChangeKind) { self.in_turn(|h| h.clock_change_in_turn(event_loop, kind)) }
     fn apply_pending(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.apply_pending_in_turn(event_loop)) }
     fn reopen(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.reopen_in_turn(event_loop)) }
     fn apply_app_color_scheme(&mut self) { self.sync_app_color_scheme(); }
@@ -620,6 +624,7 @@ impl Host {
 
     fn about_to_wait_in_turn(&mut self, event_loop: &ActiveEventLoop) -> bool {
         if self.poll_gpu_loss() { return false; }
+        super::draw::gpu_telemetry::release_gpu_timer_if_unobserved(self);
         if self.idle_geometry(event_loop) { return false; }
         if self.idle_placement(event_loop) { return false; }
         #[cfg(target_os = "macos")]
@@ -789,12 +794,8 @@ impl Host {
         self.drain_frame_presented_with(false);
         self.frame_presented.reset(); self.clear_retained_present_pending();
         #[cfg(target_os = "windows")]
-        if let Some(w) = self.win.as_mut() {
-            w.native.dxgi_present.reset();
-        }
+        if let Some(w) = self.win.as_mut() { w.native.dxgi_present.reset(); }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) {
-            wp.reset();
-        }
+        if let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) { wp.reset(); }
     }
 }

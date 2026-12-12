@@ -195,8 +195,8 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         clip_corners, cutouts, icon_stroke_scale, icon_anim_rate, icon_playback, gradient, radial, outline, shape, shape_builder,
         grid, dot_cycle, pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu, effect, shader, backdrop_blur, backdrop_color_matrix, hover_motion, hover_motion_default, hover_within, press_motion,
         group_color, group_fill, group_border, hover_share, hover_pointer_only, group_focus, group_motion, icon_turn, cache_key, offset_motion, scale_motion,
-        origin, rotate_motion, rotate_y_motion, child_exit, child_exit_motion, child_exit_opacity_motion, enter_delay, exit_delay, motion_intent, instant_motion, flight_crop, flight_in_place,
-        hold_landing, row_face, press_color, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, hover_radius, group_radius, brightness_motion, color_matrix, blend_mode, paint_contain, motion_snaps, hairline, no_offset_snap, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, rotate_y, perspective, slant, affine, mask, motion_blur, mark, paint_order, screen_units, screen_box,
+        origin, rotate_motion, rotate_y_motion, rotate_x_motion, child_exit, child_exit_motion, child_exit_opacity_motion, enter_delay, exit_delay, motion_intent, instant_motion, flight_crop, flight_in_place,
+        hold_landing, row_face, press_color, hover_border, press_border, brightness, hover_brightness, press_brightness, hover_scale, group_scale, hover_radius, group_radius, brightness_motion, color_matrix, ignores_invert_colors, blend_mode, paint_contain, motion_snaps, hairline, no_offset_snap, growth_card, offset, paint_alpha, layer_opacity, blur, rotate, rotate_y, rotate_x, perspective, slant, affine, transform_3d, mask, motion_blur, mark, paint_order, screen_units, screen_box,
     } = b;
     ({
         #[cfg(feature = "media")]
@@ -245,7 +245,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         && match (&a.group_motion, group_motion) { (None, None) => true, (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y, _ => false }
         && f32_eq(a.icon_turn, *icon_turn) && a.cache_key == *cache_key
         && opt_box_eq(&a.offset_motion, offset_motion) && opt_box_eq(&a.scale_motion, scale_motion) && a.origin == *origin
-        && opt_box_eq(&a.rotate_motion, rotate_motion) && opt_box_eq(&a.rotate_y_motion, rotate_y_motion)
+        && opt_box_eq(&a.rotate_motion, rotate_motion) && opt_box_eq(&a.rotate_y_motion, rotate_y_motion) && opt_box_eq(&a.rotate_x_motion, rotate_x_motion)
         && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion)
         && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && f32_eq(a.enter_delay, *enter_delay) && f32_eq(a.exit_delay, *exit_delay)
         && a.motion_intent == *motion_intent && a.instant_motion == *instant_motion
@@ -254,11 +254,11 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         && f32_eq(a.brightness, *brightness) && opt_f32_eq(a.hover_brightness, *hover_brightness) && opt_f32_eq(a.press_brightness, *press_brightness)
         && opt_f32_eq(a.hover_scale, *hover_scale) && opt_f32_eq(a.group_scale, *group_scale)
         && opt_f32_eq(a.hover_radius, *hover_radius) && opt_f32_eq(a.group_radius, *group_radius)
-        && opt_box_eq(&a.brightness_motion, brightness_motion) && opt_box_eq(&a.color_matrix, color_matrix) && a.blend_mode == *blend_mode
+        && opt_box_eq(&a.brightness_motion, brightness_motion) && opt_box_eq(&a.color_matrix, color_matrix) && a.ignores_invert_colors == *ignores_invert_colors && a.blend_mode == *blend_mode
         && a.paint_contain == *paint_contain && a.motion_snaps == *motion_snaps && a.hairline == *hairline && a.no_offset_snap == *no_offset_snap && a.growth_card == *growth_card
         && a.offset == *offset && f32_eq(a.paint_alpha, *paint_alpha) && f32_eq(a.layer_opacity, *layer_opacity) && f32_eq(a.blur, *blur)
-        && f32_eq(a.rotate, *rotate) && f32_eq(a.rotate_y, *rotate_y) && f32_eq(a.perspective, *perspective) && f32_eq(a.slant, *slant)
-        && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.mask, mask) && opt_box_eq(&a.motion_blur, motion_blur)
+        && f32_eq(a.rotate, *rotate) && f32_eq(a.rotate_y, *rotate_y) && f32_eq(a.rotate_x, *rotate_x) && f32_eq(a.perspective, *perspective) && f32_eq(a.slant, *slant)
+        && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.transform_3d, transform_3d) && opt_box_eq(&a.mask, mask) && opt_box_eq(&a.motion_blur, motion_blur)
         && a.mark == *mark && a.paint_order == *paint_order && a.screen_units == *screen_units && a.screen_box == *screen_box
 }
 
@@ -352,6 +352,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.on_link.is_some() == rb.on_link.is_some()
         && ra.on_link_secondary.is_some() == rb.on_link_secondary.is_some()
         && ra.on_link_hover.is_some() == rb.on_link_hover.is_some()
+        && ra.on_link_focus.is_some() == rb.on_link_focus.is_some()
         && ra.caret == rb.caret && ra.caret_style == rb.caret_style && ra.selection_style == rb.selection_style
         && ra.uncopied == rb.uncopied && ra.rings == rb.rings && ra.hanging_indent == rb.hanging_indent
         && ra.line_layouts == rb.line_layouts && ra.middle_truncate == rb.middle_truncate
@@ -442,7 +443,7 @@ fn diff_portal(a: &Option<Box<ElPortalCold>>, b: &Option<Box<ElPortalCold>>, pat
 
 fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
     let FocusSpec {
-        physical, focus_lost, enabled, opt_out, disabled, press_focus, autofocus, tab_always,
+        physical, focus_lost, enabled, opt_out, disabled, press_focus, autofocus, landmark_entry, tab_always,
         order, group, directional, selected, reveal_selected, selected_row, preserve_on_press,
         ring, ring_radius, within, ring_off, flat_within, within_keyboard, ring_for, ring_always,
         ring_except, default, press_on_return, highlight, fill, border, follows, return_to, below,
@@ -451,7 +452,7 @@ fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
     } = b;
     a.physical.is_some() == physical.is_some() && a.focus_lost.is_some() == focus_lost.is_some()
         && a.enabled == *enabled && a.opt_out == *opt_out && a.disabled == *disabled
-        && a.press_focus == *press_focus && a.autofocus == *autofocus && a.tab_always == *tab_always
+        && a.press_focus == *press_focus && a.autofocus == *autofocus && a.landmark_entry == *landmark_entry && a.tab_always == *tab_always
         && a.order == *order && a.group == *group && a.directional == *directional
         && a.selected == *selected && a.reveal_selected == *reveal_selected && a.selected_row == *selected_row
         && a.preserve_on_press == *preserve_on_press && a.ring == *ring && opt_f32_eq(a.ring_radius, *ring_radius)
@@ -506,14 +507,18 @@ fn diff_input(a: &Option<Box<InputSpec>>, b: &Option<Box<InputSpec>>, secure: bo
         || ia.decoration_strikes != ib.decoration_strikes || ia.decoration_double_strikes != ib.decoration_double_strikes
         || ia.decoration_double_underlines != ib.decoration_double_underlines
         || ia.decoration_overlines != ib.decoration_overlines || ia.decoration_lines != ib.decoration_lines
+        || ia.highlights != ib.highlights
         || ia.line_fills != ib.line_fills || ia.line_widgets != ib.line_widgets || ia.line_layouts != ib.line_layouts
         || ia.no_wrap_ranges != ib.no_wrap_ranges || ia.rich_style != ib.rich_style
         || ia.code_block_style != ib.code_block_style || ia.field_menu_disabled != ib.field_menu_disabled
         || ia.spellcheck != ib.spellcheck || ia.spellcheck_skip != ib.spellcheck_skip
         || ia.reveal_caret_on_focus != ib.reveal_caret_on_focus
-        || ia.select_all_on_focus != ib.select_all_on_focus || ia.read_only != ib.read_only
+        || ia.select_all_on_focus != ib.select_all_on_focus
+        || ia.drag_selection != ib.drag_selection || ia.read_only != ib.read_only
         || ia.local_only != ib.local_only || ia.selection_style != ib.selection_style
-        || ia.input_mode != ib.input_mode || ia.autofill != ib.autofill
+        || ia.input_mode != ib.input_mode
+        || ia.enter_key_hint != ib.enter_key_hint
+        || ia.autofill != ib.autofill
     {
         return Some(diff(path, "input", None));
     }
@@ -543,13 +548,13 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         above, above_boundary, portal: _, span_y_of, frame_motion, opacity_motion, lead,
         animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize,
         transition_motion, transition_opacity_motion, enter_in_instant, matched, matched_motion,
-        sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid,
+        sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_grid_full_rows,
         virtual_rows: _, virtual_rows_version, virtual_rows_append_only, virtual_selection_skip_eager,
         virtual_overscan, virtual_row_heights, virtual_row_heights_version, virtual_row_estimates,
-        virtual_row_estimates_version, virtual_row_set_pos, virtual_sticky_headers, virtual_items,
+        virtual_row_estimates_version, virtual_row_set_pos, virtual_row_labels, virtual_sticky_headers, virtual_visible_inset, virtual_items,
         retained, retained_layer, glide, help_icons: _,
         help_cut_target: _, help_cut_rest: _, help_delay: _, help_anchor: _,
-        material, native_view, aspect_fit, list_disc, wheel_scrolls, stick_bottom_stop,
+        large_content, material, native_view, aspect_fit, list_disc, wheel_scrolls, stick_bottom_stop,
         scroll_snap, on_path, data: _, expanded_memo: _, memo_identity: _, virtual_flat: _,
         scroll_source: _, virtual_source: _, virtual_append_source: _, virtual_items_source: _,
     } = b;
@@ -565,6 +570,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && opt_box_eq(&a.sticky, sticky)
         && a.scroll_edges == *scroll_edges && opt_box_eq(&a.growth, growth)
         && opt_f32_eq(a.virtual_estimate, *virtual_estimate) && a.virtual_axis == *virtual_axis && a.virtual_grid == *virtual_grid
+        && a.virtual_grid_full_rows == *virtual_grid_full_rows
         && a.virtual_rows_version == *virtual_rows_version && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager && a.virtual_overscan == *virtual_overscan
         && a.virtual_row_heights.is_some() == virtual_row_heights.is_some()
@@ -572,10 +578,12 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.virtual_row_estimates.is_some() == virtual_row_estimates.is_some()
         && a.virtual_row_estimates_version == *virtual_row_estimates_version
         && a.virtual_row_set_pos.is_some() == virtual_row_set_pos.is_some()
+        && a.virtual_row_labels.is_some() == virtual_row_labels.is_some()
         && a.virtual_sticky_headers == *virtual_sticky_headers
+        && a.virtual_visible_inset == *virtual_visible_inset
         && a.virtual_items.is_some() == virtual_items.is_some() && a.retained.is_some() == retained.is_some()
         && match (&a.retained_layer, retained_layer) { (Some(x), Some(y)) => x.same_bits(y), (None, None) => true, _ => false }
-        && a.glide == *glide && a.material == *material
+        && a.glide == *glide && opt_box_eq(&a.large_content, large_content) && a.material == *material
         && a.native_view == *native_view && f32_eq(a.aspect_fit, *aspect_fit) && a.list_disc == *list_disc
         && a.wheel_scrolls == *wheel_scrolls
         && a.stick_bottom_stop == *stick_bottom_stop && a.scroll_snap == *scroll_snap
@@ -613,13 +621,13 @@ fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {
 
 fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, path: &str) -> Option<MemoDiff> {
     let crate::el::HandlersRare {
-        on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck, on_spellcheck_languages,
-        modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_double_press,
-        on_middle_press, on_any_press, on_pressing_change, on_focus_change, on_focus_within_change,
+        on_a11y_action, custom_a11y_actions, on_magic_tap, on_paste, on_window_focus, on_spellcheck, on_spellcheck_languages,
+        modal, on_escape, on_back_gesture, key_layer, key_layer_up, menu_bar_key, menu_shortcut, menu_shortcut_fallback, on_double_press,
+        on_middle_press, modified_presses, on_any_press, on_pressing_change, on_focus_change, on_focus_within_change,
         hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock, gestures, on_drag,
         drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis, edge_drags,
-        long_press, keymap, control_click_presses, on_drag_start, on_drag_end, drop, app_drag,
-        app_drop, on_at_bottom, on_scroll_snap, on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows,
+        long_press, system_context_menu, keymap, control_click_presses, on_drag_start, on_drag_end, drop, app_drag,
+        app_drop, on_at_bottom, on_scroll_snap, on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_fully_visible_rows, on_visible_rows_detail,
         on_layout, on_layout_exact, on_screen_layout, on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect,
         reveal_caret, on_scroll_offset, selection_copy, selection_copy_html, virtual_document_copy,
         on_selection_change, local_only, sites: _,
@@ -645,6 +653,11 @@ fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, 
             (Some(xa), Some(xb)) => xa.len() == xb.len() && xa.iter().zip(xb.iter()).all(|(x, y)| x.id == y.id && x.label == y.label),
             _ => false,
         }
+        && match (&a.modified_presses, modified_presses) {
+            (None, None) => true,
+            (Some(ma), Some(mb)) => ma.len() == mb.len() && ma.iter().zip(mb.iter()).all(|(x, y)| x.mods == y.mods),
+            _ => false,
+        }
         && a.on_paste.as_ref().map(|p| p.rich) == on_paste.as_ref().map(|p| p.rich)
         && a.on_spellcheck.as_ref().map(|(on, _)| *on) == on_spellcheck.as_ref().map(|(on, _)| *on)
         && a.on_far_from_bottom.as_ref().map(|(d, bas, _)| (d, bas)) == on_far_from_bottom.as_ref().map(|(d, bas, _)| (d, bas))
@@ -658,11 +671,15 @@ fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, 
         return Some(diff(path, "handler options", None));
     }
     let same_presence = a.on_a11y_action.is_some() == on_a11y_action.is_some()
+        && a.on_magic_tap.is_some() == on_magic_tap.is_some()
         && a.on_window_focus.is_some() == on_window_focus.is_some()
         && a.on_spellcheck_languages.is_some() == on_spellcheck_languages.is_some()
         && a.on_escape.is_some() == on_escape.is_some()
+        && a.on_back_gesture.is_some() == on_back_gesture.is_some()
         && a.key_layer.is_some() == key_layer.is_some() && a.key_layer_up.is_some() == key_layer_up.is_some()
         && a.menu_bar_key.is_some() == menu_bar_key.is_some()
+        && a.menu_shortcut.is_some() == menu_shortcut.is_some()
+        && a.menu_shortcut_fallback.is_some() == menu_shortcut_fallback.is_some()
         && a.on_double_press.is_some() == on_double_press.is_some()
         && a.on_middle_press.is_some() == on_middle_press.is_some()
         && a.on_any_press.is_some() == on_any_press.is_some()
@@ -672,6 +689,7 @@ fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, 
         && a.on_pointer_move.is_some() == on_pointer_move.is_some() && a.pointer_lock.is_some() == pointer_lock.is_some()
         && a.on_drag.is_some() == on_drag.is_some() && a.drag_out.is_some() == drag_out.is_some()
         && a.edge_drags.is_some() == edge_drags.is_some() && a.long_press.is_some() == long_press.is_some()
+        && a.system_context_menu.is_some() == system_context_menu.is_some()
         && a.keymap.is_some() == keymap.is_some()
         && a.on_drag_start.is_some() == on_drag_start.is_some() && a.on_drag_end.is_some() == on_drag_end.is_some()
         && a.drop.is_some() == drop.is_some()
@@ -679,6 +697,8 @@ fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, 
         && a.on_growth_settled.is_some() == on_growth_settled.is_some()
         && a.on_anim_complete.is_some() == on_anim_complete.is_some()
         && a.on_visible_rows.is_some() == on_visible_rows.is_some()
+        && a.on_fully_visible_rows.is_some() == on_fully_visible_rows.is_some()
+        && a.on_visible_rows_detail.is_some() == on_visible_rows_detail.is_some()
         && a.on_layout.is_some() == on_layout.is_some() && a.on_screen_layout.is_some() == on_screen_layout.is_some()
         && a.on_drawn_layout.is_some() == on_drawn_layout.is_some() && a.on_visible.is_some() == on_visible.is_some()
         && a.on_intersection.is_some() == on_intersection.is_some() && a.on_mount.is_some() == on_mount.is_some()

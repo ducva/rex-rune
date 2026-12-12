@@ -160,6 +160,7 @@ impl RuntimeCore {
             // The user's own key or press takes over from a `Tx::focus_when_shown` still waiting.
             if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::KeyboardEdit { .. } | Action::Press(..) | Action::Focus(..)) {
                 self.kbd.focus_owed = None;
+                self.kbd.pending_virtual_focus = None;
             }
             // State may have requested focus on a newly mounted field. Resolve the new tree before
             // routing this frame's text, not after it has gone to the previous field.
@@ -249,7 +250,7 @@ impl RuntimeCore {
                 let from_change = tx.take_cold(|cold| &mut cold.select_from_change);
                 self.apply_select_request(app, request, from_change);
             }
-            if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
+            if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..) | Action::FullyVisibleRows(..) | Action::VisibleRowsDetail(..)) {
                 *ran_layout |= self.run_action(app, action, press_activation, mods_snapshot, tx).ran;
             } else {
                 let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::Intersection(..) | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));

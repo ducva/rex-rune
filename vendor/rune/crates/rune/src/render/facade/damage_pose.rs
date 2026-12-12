@@ -42,6 +42,13 @@ impl Renderer {
             rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat,
             copy_dst: bool
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        #[allow(clippy::too_many_arguments)]
+        core_mut pub(crate) fn arm_damage_scroll_culled(
+            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[Instance],
+            blit: ScrollBlit, rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32),
+            format: wgpu::TextureFormat, copy_dst: bool
+        ) -> bool;
         #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
         #[allow(clippy::too_many_arguments)]
         core_mut pub(crate) fn arm_cycle(
@@ -57,6 +64,8 @@ impl Renderer {
             format: wgpu::TextureFormat, copy_dst: bool
         ) -> Result<Vec<[i32; 4]>, &'static str>;
         core pub(crate) fn damage_drawn(&self) -> rune_render::damaged::Drawn;
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn set_damage_copy_target(&self, target: rune_render::CopyRingTarget);
         #[cfg(any(target_os = "windows", test))]
         core pub(crate) fn disarm_damage(&self);
         #[cfg(any(test, not(target_arch = "wasm32")))]
@@ -140,6 +149,7 @@ impl Renderer {
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue, surface: &crate::NativeSurface
         ) -> Result<Option<crate::native_surface::ImportedSurface>, String>;
         core pub(crate) fn last_instances(&self) -> Option<&[Instance]>;
+        #[cfg(any(test, target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
         core_mut pub(crate) fn next_instances(
             &mut self, paint: u64, patched: Option<Vec<u32>>, instances: &[Instance]
         );
@@ -169,6 +179,10 @@ impl Renderer {
         core_mut pub fn compile_pinned_now(
             &mut self, device: &wgpu::Device, kind: u32
         ) -> Result<(), String>;
+        #[doc(hidden)]
+        core_mut pub fn compile_pinned_classic_now(
+            &mut self, device: &wgpu::Device, kind: u32
+        ) -> Result<(), String>;
         #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
         core_mut pub(crate) fn wait_pinned(&mut self);
         core_mut pub(crate) fn warm_effects(&mut self, device: &wgpu::Device);
@@ -193,7 +207,19 @@ impl Renderer {
         );
         core pub fn prewarm_shaders(&self) -> &[crate::ShaderSpec];
         core_mut pub fn prewarm_shader(&mut self, device: &wgpu::Device, spec: &crate::ShaderSpec);
-        #[cfg(not(target_arch = "wasm32"))]
+        core pub fn shader_status(&self, device: &wgpu::Device, spec: &crate::ShaderSpec) -> crate::ShaderStatus;
+        core_mut pub(crate) fn sync_element_shader_statuses(
+            &mut self,
+            device: &wgpu::Device,
+            watched: &[u64],
+            report: &mut dyn FnMut(u64, crate::ShaderStatus)
+        );
+        core_mut pub(crate) fn watch_element_shaders(
+            &mut self,
+            device: &wgpu::Device,
+            watched: &[u64],
+            report: &mut dyn FnMut(u64, crate::ShaderStatus)
+        );
         core_mut pub(crate) fn warm_element_shaders(&mut self, device: &wgpu::Device);
         core_mut pub(crate) fn set_sync_element_shaders(&mut self, sync: bool);
         #[doc(hidden)]
@@ -203,6 +229,14 @@ impl Renderer {
         ) -> FillDrift;
         #[doc(hidden)]
         core pub fn make_backdrop_blur(&self, device: &wgpu::Device);
+        #[doc(hidden)]
+        core pub fn make_compact_glyph(&self, device: &wgpu::Device);
+        #[cfg(target_os = "windows")]
+        #[doc(hidden)]
+        core pub fn make_rect_opaque(&self, device: &wgpu::Device);
+        #[cfg(target_os = "windows")]
+        #[doc(hidden)]
+        core pub fn make_rect_fast(&self, device: &wgpu::Device);
         #[doc(hidden)]
         core pub fn first_use_ms(&self, device: &wgpu::Device) -> Vec<(&'static str, f64)>;
         core pub(crate) fn pose_epochs(&self) -> (u64, u64);
@@ -250,6 +284,35 @@ impl Renderer {
             encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4],
             input: pose::PoseArmInput<'_>
         ) -> Option<pose::ArmedPoseDraw>;
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn poll_gpu_timer(
+            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, device_lost: bool
+        ) -> rune_render::CompletedTimestamps;
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn has_gpu_timer(&self) -> bool;
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn begin_gpu_timer(
+            &mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame_seq: u64,
+            defer_end_to_post_pass: bool
+        ) -> bool;
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn active_gpu_post_pass_end_writes(
+            &self
+        ) -> Option<wgpu::RenderPassTimestampWrites<'_>>;
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn resolve_gpu_timer(&mut self, encoder: &mut wgpu::CommandEncoder);
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn finish_gpu_timer_submit(&mut self, queue: &wgpu::Queue);
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn abort_gpu_timer(&mut self);
+        #[cfg(not(target_arch = "wasm32"))]
+        core_mut pub(crate) fn release_gpu_timer(&mut self);
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn reset_frame_draw_stats(&self);
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn note_extra_draw_pass(&self, passes: u32, draws: u32);
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn take_frame_draw_stats(&self) -> rune_render::FrameDrawStats;
         core pub fn layer_encode_passes(&self) -> u64;
         core pub fn is_pose_armed(&self) -> bool;
         core pub fn pose_16b_writes(&self) -> u64;
@@ -328,6 +391,27 @@ impl Renderer {
         blend: wgpu::BlendState,
     ) -> wgpu::RenderPipeline {
         rune_render::RendererCore::pipeline_with(
+            device,
+            layout,
+            shader,
+            format,
+            vertex_entry,
+            label,
+            blend,
+        )
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn pipeline_with_blend(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        shader: &rune_render::dxbc::Shaders,
+        format: wgpu::TextureFormat,
+        vertex_entry: &str,
+        label: &str,
+        blend: Option<wgpu::BlendState>,
+    ) -> wgpu::RenderPipeline {
+        rune_render::RendererCore::pipeline_with_blend(
             device,
             layout,
             shader,

@@ -75,12 +75,22 @@ pub(crate) trait AppDriver: ViewDriver {
     fn on_mods(&mut self, mods: crate::Mods, tx: &mut Tx) -> bool;
     fn has_on_visibility(&self) -> bool;
     fn on_visibility(&mut self, visible: bool, tx: &mut Tx);
+    fn has_on_url_change(&self) -> bool;
+    fn on_url_change(&mut self, url: &str, tx: &mut Tx);
+    fn has_on_network_change(&self) -> bool;
+    fn on_network_change(&mut self, status: crate::NetworkStatus, tx: &mut Tx);
+    fn has_on_clock_change(&self) -> bool;
+    fn on_clock_change(&mut self, kind: crate::ClockChangeKind, tx: &mut Tx);
     fn has_on_file_drag(&self) -> bool;
     fn on_file_drag(&mut self, active: bool, tx: &mut Tx);
     fn has_on_frame_landed(&self) -> bool;
     fn on_frame_landed(&mut self, landed: crate::FrameLanded, tx: &mut Tx);
     fn has_on_ime(&self) -> bool;
     fn on_ime(&mut self, ev: &Ime, tx: &mut Tx) -> bool;
+    fn has_on_magic_tap(&self) -> bool;
+    fn on_magic_tap(&mut self, tx: &mut Tx) -> bool;
+    fn has_on_back_gesture(&self) -> bool;
+    fn on_back_gesture(&mut self, ev: crate::BackGestureEvent, tx: &mut Tx) -> bool;
     fn has_on_field_menu(&self) -> bool;
     fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx);
     fn has_on_popup_menu(&self) -> bool;
@@ -116,9 +126,14 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) on_key_up_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
+    pub(crate) on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
+    pub(crate) on_clock_change: Option<crate::clock::OnClockChange<S>>,
     pub(crate) on_file_drag: Option<OnFileDrag<S>>,
     pub(crate) on_frame_landed: Option<crate::app::OnFrameLanded<S>>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
+    pub(crate) on_magic_tap: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(crate) on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
     pub(crate) turn_scope: Option<crate::app::TurnScope<S>>,
@@ -144,9 +159,14 @@ impl<S: 'static> RuntimeHooks<S> {
             on_key_up_capture: None,
             on_mods: None,
             on_visibility: None,
+            on_url_change: None,
+            on_network_change: None,
+            on_clock_change: None,
             on_file_drag: None,
             on_frame_landed: None,
             on_ime: None,
+            on_magic_tap: None,
+            on_back_gesture: None,
             on_field_menu: None,
             on_popup_menu: None,
             turn_scope: None,
@@ -349,6 +369,36 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         }
     }
 
+    fn has_on_url_change(&self) -> bool {
+        self.hooks.on_url_change.is_some()
+    }
+
+    fn on_url_change(&mut self, url: &str, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_url_change {
+            app_call!(f, self.state, url, tx);
+        }
+    }
+
+    fn has_on_network_change(&self) -> bool {
+        self.hooks.on_network_change.is_some()
+    }
+
+    fn on_network_change(&mut self, status: crate::NetworkStatus, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_network_change {
+            app_call!(f, self.state, status, tx);
+        }
+    }
+
+    fn has_on_clock_change(&self) -> bool {
+        self.hooks.on_clock_change.is_some()
+    }
+
+    fn on_clock_change(&mut self, kind: crate::ClockChangeKind, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_clock_change {
+            app_call!(f, self.state, kind, tx);
+        }
+    }
+
     fn has_on_file_drag(&self) -> bool {
         self.hooks.on_file_drag.is_some()
     }
@@ -377,6 +427,32 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         let Some(f) = self.hooks.on_ime else { return false };
         let state = match &mut self.hooks.playground {
             Some(playground) if !playground.stage_hears(self.state) => None,
+            Some(playground) => playground.key_state(self.state),
+            None => Some(&mut *self.state),
+        };
+        state.is_some_and(|state| Tx::took(app_call!(f, state, ev, tx), tx))
+    }
+
+    fn has_on_magic_tap(&self) -> bool {
+        self.hooks.on_magic_tap.is_some()
+    }
+
+    fn on_magic_tap(&mut self, tx: &mut Tx) -> bool {
+        let Some(f) = self.hooks.on_magic_tap else { return false };
+        let state = match &mut self.hooks.playground {
+            Some(playground) => playground.key_state(self.state),
+            None => Some(&mut *self.state),
+        };
+        state.is_some_and(|state| Tx::took(app_call!(f, state, tx), tx))
+    }
+
+    fn has_on_back_gesture(&self) -> bool {
+        self.hooks.on_back_gesture.is_some()
+    }
+
+    fn on_back_gesture(&mut self, ev: crate::BackGestureEvent, tx: &mut Tx) -> bool {
+        let Some(f) = self.hooks.on_back_gesture else { return false };
+        let state = match &mut self.hooks.playground {
             Some(playground) => playground.key_state(self.state),
             None => Some(&mut *self.state),
         };

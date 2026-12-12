@@ -99,15 +99,20 @@ impl Host {
                     let native = &mut w.native;
                     native.materials.teardown(native.mode.handover_mut());
                 }
+                w.shutdown_cpu_presenter();
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
+                w.native.input_pane.clear();
                 w.native.native_views.detach_all();
                 self.menus.detach_window();
+                self.app.rt_mut().set_has_native_menubar(false);
                 crate::platform::win32::destroy_window_now(&w.window);
                 crate::marks::mark("window.destroyed");
             }
             self.clear_native_handle();
         }
+        #[cfg(target_os = "windows")]
+        self.reset_windows_input_pane_inset();
         self.app.set_live_visible(false);
         // While the window still shows its last frames.
         self.settle_trace_presents();

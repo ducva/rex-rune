@@ -92,6 +92,9 @@ impl Windows {
             app_events::install_quit(&this.hosts, &this.proxy);
             this.power_watch.sync(&this.hosts, &this.proxy);
             this.clipboard_watch.sync(&this.hosts, &this.proxy);
+            this.memory_pressure.start(&this.proxy);
+            this.network_watch.sync(&this.hosts, &this.proxy);
+            this.clock_watch.start(&this.proxy);
             crate::open_url::incoming::settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
@@ -168,6 +171,10 @@ impl Windows {
             // The frames windows want next (`redraw`), and on Windows the paints the system keeps
             // putting off behind another window's.
             let now = crate::time::now();
+            if !event_loop.exiting() && this.memory_pressure.poll(now) {
+                this.memory_warning(event_loop);
+                this.cleanup(event_loop);
+            }
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             if !event_loop.exiting()
                 && let Some(inspect) = this.inspect.as_mut()
@@ -181,6 +188,12 @@ impl Windows {
                 }
             }
             for host in this.hosts.iter_mut().flatten() { host.turn_ends(event_loop, now); }
+            if !event_loop.exiting() {
+                this.network_watch.sync(&this.hosts, &this.proxy);
+                if let Some(status) = this.network_watch.latest() {
+                    this.network_status(event_loop, status);
+                }
+            }
             if !event_loop.exiting() && !this.retired_gpus.is_empty() {
                 this.retired_gpus.poll_due(now);
             }
@@ -306,6 +319,9 @@ impl Windows {
         self.display_watch.shutdown();
         self.power_watch.shutdown();
         self.clipboard_watch.shutdown();
+        self.memory_pressure.shutdown();
+        self.network_watch.shutdown();
+        self.clock_watch.shutdown();
         let step = app_events::exiting_hosts(
             &mut self.hosts,
             &mut self.on_display_close,
@@ -320,6 +336,14 @@ impl Windows {
         );
         #[cfg(not(target_arch = "wasm32"))]
         if step == app_events::ExitStep::FastExit && let Some(last) = fast_hook {
+            #[cfg(target_os = "windows")]
+            for host in self.hosts.iter_mut().flatten() {
+                if let Some(window_host) = host.as_inspect_host()
+                    && let Some(w) = window_host.win.as_mut()
+                {
+                    w.shutdown_cpu_presenter();
+                }
+            }
             app_events::prepare_fast_exit_wayland(&mut self.hosts, event_loop);
             crate::quit::end_fast(last);
         }

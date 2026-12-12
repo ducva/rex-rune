@@ -11,6 +11,18 @@ pub(in crate::runtime) use queue::{ActionQueue, ActionResult, ModifiersSnapshot,
 #[cfg(debug_assertions)]
 use queue::{handler_name, stall_path};
 
+/// Target verification policy carried by a queued [`Action::Paste`].
+pub(in crate::runtime) enum PasteTarget {
+    /// Untargeted paste (tests, scripts, and direct host pastes).
+    Any,
+    /// Targeted clipboard paste: dropped unless `RuntimeCore::paste_target()` still matches.
+    Targeted(Option<String>),
+    /// Android `InputConnection.commitContent`: dropped unless the originating non-secure
+    /// `paste_target()` still matches and `accepts_commit_content()` still holds at delivery time.
+    #[cfg(any(target_os = "android", test))]
+    CommitContent(Option<String>),
+}
+
 pub(in crate::runtime) enum Action {
     WindowFocus(bool),
     Physical(crate::PhysicalInput, Option<physical_dispatch::Fallback>, Option<crate::Modifier>),
@@ -33,6 +45,8 @@ pub(in crate::runtime) enum Action {
     AnimComplete { path: Option<String>, token: u64, finished: bool },
     FarFromBottom(String, bool),
     VisibleRows(String, std::ops::Range<usize>),
+    FullyVisibleRows(String, std::ops::Range<usize>),
+    VisibleRowsDetail(String, crate::el::VisibleRows),
     Layout(String, [f32; 4]),
     ScreenLayout(String, [f32; 4]),
     /// `El::on_drawn_layout`; true when only a live value, scroll or animation moved it.
@@ -45,6 +59,8 @@ pub(in crate::runtime) enum Action {
     DoublePress(String, bool, Option<PointerEvent>), // true for a touch double tap
     /// `El::on_middle_press`.
     MiddlePress(String, Option<PointerEvent>),
+    /// `El::on_press_with`: pointer-only modifier-chord press (path, down-time modifiers, touch tap, press point).
+    ModifiedPress(String, crate::Mods, bool, Option<PointerEvent>),
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
     AnyPress(String, crate::PointerButton, PointerEvent),
     /// A text's link and the button that clicked it (the primary or the middle).
@@ -100,7 +116,7 @@ pub(in crate::runtime) enum Action {
     KeyboardEdit { target: app_ime::KeyboardTarget, edit: app_ime::KeyboardEdit },
     /// A platform soft-keyboard session closed; ends only `target`'s open composition.
     KeyboardClosed(app_ime::KeyboardTarget),
-    Paste(crate::ClipboardContent, Option<Option<String>>),
+    Paste(crate::ClipboardContent, PasteTarget),
     /// A `Tx::read_clipboard` callback's id and what the clipboard held.
     ClipboardRead(u64, crate::ClipboardContent),
     /// A `Tx::read_primary_selection` callback's id and what PRIMARY held.
@@ -135,6 +151,8 @@ pub(in crate::runtime) enum Action {
     FieldMenu(String, (f32, f32), Option<(f32, f32)>),
     /// A native touch selection handle drag step queued by edge scroll for a focused text field.
     HandleDrag(f32, f32),
+    /// An in-window text selection drag-and-drop commit (same-field or cross-field move/copy).
+    TextDrag(Box<crate::runtime::selection::drag::TextDragDrop>),
     Blur,
     /// What assistive technology asked of an element (`a11y/actions.rs`).
     A11y(String, crate::a11y::actions::A11yAct),
@@ -243,6 +261,8 @@ impl RuntimeCore {
             Action::Layout(p, _) => sites(p)?.layout,
             Action::DrawnLayout(p, ..) => sites(p)?.drawn_layout,
             Action::VisibleRows(p, _) => sites(p)?.visible_rows,
+            Action::FullyVisibleRows(p, _) => sites(p)?.fully_visible_rows,
+            Action::VisibleRowsDetail(p, _) => sites(p)?.visible_rows_detail,
             _ => None,
         }
     }
@@ -340,7 +360,7 @@ fn reads_text_layout(action: &Action) -> bool {
         },
         Action::Physical(_, Some(fb), _) if fb.has_commands() => true,
         Action::EditCommands(_) => true,
-        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragStart(..) => true,
+        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::ModifiedPress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragStart(..) | Action::TextDrag(..) => true,
         _ => false,
     }
 }

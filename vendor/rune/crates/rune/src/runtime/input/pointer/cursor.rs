@@ -111,7 +111,11 @@ impl RuntimeCore {
         self.pointer.pos = Some((x, y));
         self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
         self.autoscroll_moved(x, y);
-        if self.in_viewport(x, y) { self.pointer.set_left(false); }
+        let in_vp = self.in_viewport(x, y);
+        if in_vp { self.pointer.set_left(false); }
+        if emit_move && !self.pointer.is_touch_input() && !was_left && in_vp {
+            self.pointer.moved_for_frame = true;
+        }
         let known_top = if emit_move {
             let top = self.top_hit(x, y);
             if let Some(t) = top {
@@ -171,6 +175,12 @@ impl RuntimeCore {
             return;
         }
         if drag_out.is_some_and(|threshold| crate::drag_out::past_threshold(at, (x, y), threshold)) && self.start_drag_out(app, path) {
+            return;
+        }
+        if self.edit.text_drag.is_engaged() {
+            if drag_move {
+                self.step_text_drag_move(x, y, true);
+            }
             return;
         }
         let claimed = drag_move && self.try_claim_mouse_drag(x, y);
@@ -256,6 +266,7 @@ impl RuntimeCore {
         let prev_link = self.hovered_link();
         let prev_link_pressed = self.pointer.press_held().is_some_and(|h| h.link.is_some() && !h.moved && h.inside());
         let prev_sel = self.selection_drag_snapshot();
+        let prev_drop_caret = self.edit.text_drag.drop_caret().cloned();
         let prev_edge = self.edit.selectable.edge.running();
         let prev_drag_edge = self.scroll.drag_edge.running();
         let prev_autoscroll = self.pointer.autoscroll_armed();
@@ -268,6 +279,7 @@ impl RuntimeCore {
             || self.hovered_link() != prev_link
             || self.pointer.press_held().is_some_and(|h| h.link.is_some() && !h.moved && h.inside()) != prev_link_pressed
             || self.selection_drag_snapshot() != prev_sel
+            || self.edit.text_drag.drop_caret() != prev_drop_caret.as_ref()
             || (!prev_edge && self.edit.selectable.edge.running())
             || (!prev_drag_edge && self.scroll.drag_edge.running())
             || (!prev_autoscroll && self.pointer.autoscroll_armed())
@@ -383,6 +395,13 @@ impl RuntimeCore {
 
     pub fn pointer_leave(&mut self) {
         if self.pointer_position_locked() { return; }
+        self.pointer.moved_for_frame = false;
+        if self.edit.text_drag.is_active() {
+            let at = self.pointer.pos.unwrap_or((0.0, 0.0));
+            if self.handoff_text_drag_to_drag_out(at) {
+                return;
+            }
+        }
         self.pointer.cursor_override = None;
         self.pointer.hook_pointer = None;
         self.pointer.long_press.disarm_mouse();
@@ -498,6 +517,87 @@ impl RuntimeCore {
         self.cursor_origin(x, y).map(|i| self.tree.nodes[i].path.as_str())
     }
 
+    /// Resolves the cursor shape at view point `(x, y)`, returning the node that owns the
+    /// resolved cursor and, for inline text links, the hit link index.
+    pub(super) fn resolve_cursor_at(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> (crate::el::Cursor, Option<usize>, Option<usize>) {
+        // An element on its way out has no cursor: `Cursor::Hidden` ends when it's removed.
+        // Selectable text and hoverable hit targets keep their own cursor inside a pressable or
+        // draggable ancestor.
+        let Some(mut i) = self.cursor_origin(x, y) else {
+            return (crate::el::Cursor::Default, None, None);
+        };
+        if self.explicit_cursor(i).is_none()
+            && (self.tree.nodes[i].input.is_some() || self.tree.nodes[i].role() == "textbox")
+            && !self.disabled_textbox(i)
+        {
+            let c = if let Some(dc) = self.input_selection_drag_cursor(i, x, y) {
+                dc
+            } else if self.input_pointer_cursor(i, x, y) {
+                crate::el::Cursor::Pointer
+            } else {
+                crate::el::Cursor::Text
+            };
+            return (c, Some(i), None);
+        }
+        if (self.is_selectable(i) || self.tree.nodes[i].handlers.cursor.is_none())
+            && !self.edit.selectable.phase.dragging()
+            && let Some(link_idx) = self.link_at(i, x, y)
+        {
+            // The hand, unless the text names another shape for its links (`El::link_cursor`).
+            let c = self.tree.nodes[i]
+                .text()
+                .and_then(|t| t.cold.link_cursor)
+                .unwrap_or(crate::el::Cursor::Pointer);
+            return (c, Some(i), Some(link_idx));
+        }
+        if self.explicit_cursor(i).is_none()
+            && let Some(edge) = self.bare_resize_edge(i)
+        {
+            return (edge.cursor(), Some(i), None);
+        }
+        loop {
+            if let Some(c) = self.explicit_cursor(i) {
+                return (c, Some(i), None);
+            }
+            if self.is_disabled_control(i) {
+                // An explicit cursor on an enclosing disabled control (such as `.cursor(..)` on a
+                // disabled `TextInput` or `NumberField` wrapper) wins over `disabled_cursor` and
+                // `press_cursor`'s default arrow without letting an enabled ancestor's cursor
+                // (such as a canvas's `Crosshair`) bleed through.
+                if let Some(c) = self.disabled_control_explicit_cursor(i) {
+                    return (c, Some(i), None);
+                }
+                if !self.disabled_cursor_suppressed(i) {
+                    if let Some(dc) = self.commit.defaults.disabled_cursor {
+                        return (dc, Some(i), None);
+                    }
+                    if self.commit.defaults.press_cursor.is_some() {
+                        return (crate::el::Cursor::Default, Some(i), None);
+                    }
+                }
+            } else if let Some(pc) = self.commit.defaults.press_cursor {
+                let disabled = self.tree.nodes[i].a11y.disabled || self.disabled_textbox(i);
+                if disabled && !self.disabled_cursor_suppressed(i) {
+                    return (crate::el::Cursor::Default, Some(i), None);
+                }
+                if !disabled
+                    && (self.tree.nodes[i].handlers.on_press.is_some()
+                        || self.tree.nodes[i].handlers.on_double_press.is_some())
+                {
+                    return (pc, Some(i), None);
+                }
+            }
+            let Some(parent) = self.tree.nodes[i].parent() else {
+                return (crate::el::Cursor::Default, None, None);
+            };
+            i = parent;
+        }
+    }
+
     /// The pointer shape the shell should show: an active programmatic override
     /// ([`Tx::set_cursor`](crate::Tx::set_cursor)) while the pointer is inside the window, else
     /// the pressed element's while a gesture holds the pointer, else the one under it in the
@@ -514,66 +614,9 @@ impl RuntimeCore {
         }
         let Some((x, y)) = in_view else { return crate::el::Cursor::Default };
         if let Some(pan) = self.autoscroll_cursor() { return pan; }
-        // An element on its way out has no cursor: `Cursor::Hidden` ends when it's removed.
-        // Selectable text and hoverable hit targets keep their own cursor inside a pressable or
-        // draggable ancestor.
-        let Some(mut i) = self.cursor_origin(x, y) else {
-            return crate::el::Cursor::Default;
-        };
-        if self.explicit_cursor(i).is_none()
-            && (self.tree.nodes[i].input.is_some() || self.tree.nodes[i].role() == "textbox")
-            && !self.disabled_textbox(i)
-        {
-            return if self.input_pointer_cursor(i, x, y) { crate::el::Cursor::Pointer } else { crate::el::Cursor::Text };
-        }
-        if (self.is_selectable(i) || self.tree.nodes[i].handlers.cursor.is_none())
-            && !self.edit.selectable.phase.dragging()
-            && self.link_at(i, x, y).is_some()
-        {
-            // The hand, unless the text names another shape for its links (`El::link_cursor`).
-            return self.tree.nodes[i].text().and_then(|t| t.cold.link_cursor).unwrap_or(crate::el::Cursor::Pointer);
-        }
-        if self.explicit_cursor(i).is_none()
-            && let Some(edge) = self.bare_resize_edge(i)
-        {
-            return edge.cursor();
-        }
-        loop {
-            if let Some(c) = self.explicit_cursor(i) {
-                return c;
-            }
-            if self.is_disabled_control(i) {
-                // An explicit cursor on an enclosing disabled control (such as `.cursor(..)` on a
-                // disabled `TextInput` or `NumberField` wrapper) wins over `disabled_cursor` and
-                // `press_cursor`'s default arrow without letting an enabled ancestor's cursor
-                // (such as a canvas's `Crosshair`) bleed through.
-                if let Some(c) = self.disabled_control_explicit_cursor(i) {
-                    return c;
-                }
-                if !self.disabled_cursor_suppressed(i) {
-                    if let Some(dc) = self.commit.defaults.disabled_cursor {
-                        return dc;
-                    }
-                    if self.commit.defaults.press_cursor.is_some() {
-                        return crate::el::Cursor::Default;
-                    }
-                }
-            } else if let Some(pc) = self.commit.defaults.press_cursor {
-                let disabled = self.tree.nodes[i].a11y.disabled || self.disabled_textbox(i);
-                if disabled && !self.disabled_cursor_suppressed(i) {
-                    return crate::el::Cursor::Default;
-                }
-                if !disabled
-                    && (self.tree.nodes[i].handlers.on_press.is_some()
-                        || self.tree.nodes[i].handlers.on_double_press.is_some())
-                {
-                    return pc;
-                }
-            }
-            let Some(parent) = self.tree.nodes[i].parent() else { return crate::el::Cursor::Default };
-            i = parent;
-        }
+        self.resolve_cursor_at(x, y).0
     }
+
 
     /// Whether `n` carries an explicit [`crate::El::cursor`] (excluding the auto-assigned
     /// `TextFlags::SELECTABLE_CURSOR`) without registering its full box in `hit.hits`.

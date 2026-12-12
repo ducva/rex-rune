@@ -87,6 +87,12 @@ impl RuntimeCore {
             Action::VisibleRows(path, range) => {
                 self.node(&path).and_then(|n| n.handlers.on_visible_rows.clone()).is_some_and(|f| f(app.states(), range))
             }
+            Action::FullyVisibleRows(path, range) => {
+                self.node(&path).and_then(|n| n.handlers.on_fully_visible_rows.clone()).is_some_and(|f| f(app.states(), range))
+            }
+            Action::VisibleRowsDetail(path, visible) => {
+                self.node(&path).and_then(|n| n.handlers.on_visible_rows_detail.clone()).is_some_and(|f| f(app.states(), visible))
+            }
             Action::Layout(path, rect) => node_tx!(path, on_layout, rect),
             Action::ScreenLayout(path, rect) => node_tx!(path, on_screen_layout, rect),
             Action::DrawnLayout(path, rect, _) => node_tx!(path, on_drawn_layout, rect),
@@ -103,6 +109,9 @@ impl RuntimeCore {
                 let exiting = || (!inside).then(|| self.tree.find_path(&path, |_| true)).flatten().and_then(|i| self.tree.nodes[i].handlers.on_hover_change.clone());
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_hover_change.clone()).or(gone).or_else(exiting) else { return false };
                 f(app.states(), inside, one);
+                if inside && let Some(delay) = one.take_cold(|cold| &mut cold.defer_hover_enter) {
+                    self.defer_hover_enter(&path, delay);
+                }
                 true
             }
             Action::PressingChange(_, pressing, id) => {
@@ -160,6 +169,22 @@ impl RuntimeCore {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_middle_press.clone()) else { return false };
                 log_event!(self, "middle press {path}");
                 one.button = crate::PointerButton::Middle;
+                one.press_point = point.map(Box::new);
+                f(app.states(), one);
+                true
+            }
+            Action::ModifiedPress(path, mods, touch, point) => {
+                let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else { return false };
+                let Some(f) = self.tree.nodes[i]
+                    .handlers
+                    .get()
+                    .and_then(|h| h.matching_modified_press(mods, self.kbd.key_platform))
+                else {
+                    return false;
+                };
+                log_event!(self, "modified press {path}");
+                one.button = crate::PointerButton::Primary;
+                one.touch_tap = touch;
                 one.press_point = point.map(Box::new);
                 f(app.states(), one);
                 true
@@ -243,8 +268,9 @@ impl RuntimeCore {
             }
             Action::DragEnd(path, outcome) => {
                 log_event!(self, "drag-end {outcome:?} {path}");
+                let moved_text = self.run_text_drag_os_end(app, &path, outcome, one);
                 let fallback = self.pointer.app_drag.take_handoff_drag_end(&path);
-                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_end.clone()).or(fallback) else { return false };
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_drag_end.clone()).or(fallback) else { return moved_text };
                 f(app.states(), outcome, one);
                 true
             }
@@ -280,28 +306,89 @@ impl RuntimeCore {
             Action::KeyboardEdit { target, edit } => self.run_keyboard_edit(app, target, edit, one),
             Action::KeyboardClosed(target) => self.run_keyboard_closed(app, target, one),
             Action::Paste(mut content, target) => {
-                if target.is_some_and(|target| target != self.paste_target()) { return false; }
+                #[cfg(any(target_os = "android", test))]
+                let commit_content = matches!(&target, PasteTarget::CommitContent(_));
+                let target_mismatch = match target {
+                    PasteTarget::Any => false,
+                    PasteTarget::Targeted(expected) => expected != self.paste_target(),
+                    #[cfg(any(target_os = "android", test))]
+                    PasteTarget::CommitContent(expected) => {
+                        expected != self.paste_target()
+                            || self.has_secure_focus()
+                            || !self.accepts_commit_content()
+                    }
+                };
+                if target_mismatch {
+                    #[cfg(any(target_os = "android", test))]
+                    {
+                        self.edit.last_paste_accepted = false;
+                    }
+                    return false;
+                }
                 let hook = self.focused_input().and_then(|i| i.paste.clone());
                 self.mark_wasm_own_pills(&mut content);
                 let own_pills = content.has_own_pills();
+                #[cfg(any(target_os = "android", test))]
+                let mut field_accepted = false;
                 let into_field = |mut state: crate::states::States<'_>, access: &crate::el::EditFn, tx: &mut Tx| {
-                    if hook.is_some_and(|hook| hook(state.reborrow(), &content, tx)) { return EditOutcome::default(); }
+                    #[cfg(any(target_os = "android", test))]
+                    if commit_content && access(state.reborrow()).is_none_or(|e| e.is_secure()) {
+                        return EditOutcome::default();
+                    }
+                    if hook.is_some_and(|hook| hook(state.reborrow(), &content, tx)) {
+                        #[cfg(any(target_os = "android", test))]
+                        {
+                            field_accepted = true;
+                        }
+                        return EditOutcome::default();
+                    }
                     let Some(edit) = access(state) else { return EditOutcome::default(); };
                     // A rich field keeps the paste's formatting. The HTML was sanitised when it
                     // was read, and `from_html` keeps only its own safe subset anyway.
                     if let Some(html) = content.html() && edit.is_rich() && !edit.is_secure() {
+                        #[cfg(any(target_os = "android", test))]
+                        {
+                            field_accepted = true;
+                        }
                         return if own_pills { edit.paste_html_with_pills(html, content.text()) } else { edit.paste_html(html, content.text()) };
                     }
                     if !content.has_plain() { return EditOutcome::default(); }
+                    #[cfg(any(target_os = "android", test))]
+                    {
+                        field_accepted = true;
+                    }
                     edit.paste(content.text())
                 };
                 if !self.focused_input_read_only() && self.with_focused_state(app, into_field, one) {
                     log_event!(self, "paste field");
+                    #[cfg(any(target_os = "android", test))]
+                    {
+                        self.edit.last_paste_accepted = field_accepted;
+                    }
                     true
-                } else if let Some(f) = self.app_paste_handler() && (f.call)(app.states(), &content, one) {
-                    log_event!(self, "paste window");
-                    true
-                } else { false }
+                } else {
+                    #[cfg(any(target_os = "android", test))]
+                    let block_window_paste = commit_content && self.focused_input().is_some();
+                    #[cfg(not(any(target_os = "android", test)))]
+                    let block_window_paste = false;
+                    if !block_window_paste
+                        && let Some(f) = self.app_paste_handler()
+                        && (f.call)(app.states(), &content, one)
+                    {
+                        log_event!(self, "paste window");
+                        #[cfg(any(target_os = "android", test))]
+                        {
+                            self.edit.last_paste_accepted = true;
+                        }
+                        true
+                    } else {
+                        #[cfg(any(target_os = "android", test))]
+                        {
+                            self.edit.last_paste_accepted = false;
+                        }
+                        false
+                    }
+                }
             }
             Action::ClipboardRead(id, mut content) => {
                 self.mark_wasm_own_pills(&mut content);
@@ -322,6 +409,7 @@ impl RuntimeCore {
             Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
             Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
             Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
+            Action::TextDrag(drop) => self.run_text_drag_drop(app, *drop, one),
             Action::Blur => {
                 if self.kbd.focus.path().is_none() { return false; }
                 self.set_focus(app, None, self.kbd.focus.keyboard());

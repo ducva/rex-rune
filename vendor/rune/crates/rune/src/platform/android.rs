@@ -10,8 +10,19 @@
 
 #[cfg(target_os = "android")]
 mod a11y;
+#[cfg(test)]
+mod accessibility_prefs_tests;
+#[cfg(test)]
+mod back_gesture_tests;
 #[cfg(target_os = "android")]
 pub(crate) mod bridge;
+#[cfg(target_os = "android")]
+pub(crate) mod credentials_jni;
+#[cfg(test)]
+mod capture_exclusion_tests;
+pub(crate) mod commit_content;
+#[cfg(test)]
+mod commit_content_tests;
 #[cfg(target_os = "android")]
 mod document;
 pub(crate) mod editor;
@@ -26,6 +37,9 @@ mod ime_window_tests;
 pub(crate) mod input;
 #[cfg(test)]
 mod input_tests;
+pub(crate) mod incoming_share;
+#[cfg(test)]
+mod incoming_share_tests;
 pub(crate) mod links;
 #[cfg(test)]
 mod links_tests;
@@ -34,6 +48,11 @@ mod logcat;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
+#[cfg(all(target_os = "android", feature = "media"))]
+mod media_jni;
+pub(crate) mod memory;
+#[cfg(test)]
+mod memory_tests;
 mod page;
 pub(crate) mod perf_hint;
 #[cfg(test)]
@@ -47,6 +66,8 @@ pub(crate) mod presence;
 pub(crate) mod prewarm;
 #[cfg(test)]
 mod prewarm_tests;
+#[cfg(test)]
+mod saved_state_tests;
 #[cfg(target_os = "android")]
 mod presence_jni;
 pub(crate) mod selection;
@@ -54,6 +75,8 @@ pub(crate) mod selection;
 mod selection_jni;
 #[cfg(test)]
 mod selection_tests;
+#[cfg(target_os = "android")]
+mod spell_jni;
 pub(crate) mod stack;
 #[cfg(test)]
 mod stack_tests;

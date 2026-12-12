@@ -83,7 +83,7 @@ impl RuntimeCore {
                     | Action::DrawnLayout(..)
                     | Action::Visible(..)
                     | Action::Intersection(..)
-                    | Action::VisibleRows(..)
+                    | Action::VisibleRows(..) | Action::FullyVisibleRows(..) | Action::VisibleRowsDetail(..)
                     | Action::AtBottom(..)
                     | Action::ScrollSnap(..)
                     | Action::GrowthSettled(..)
@@ -205,7 +205,7 @@ impl RuntimeCore {
                     q.action,
                     Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
                         | Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
-                        | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..)
+                        | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..) | Action::FullyVisibleRows(..) | Action::VisibleRowsDetail(..)
                         | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::FarFromBottom(..)
                         | Action::SelectionChange(..)
                         | Action::AnimComplete { .. }
@@ -254,6 +254,8 @@ impl RuntimeCore {
         let mut live_woke = self.take_live_wake();
         // Another window may have switched the font families since this one's last frame.
         self.follow_font_families();
+        // Sync live page URL in case a programmatic `web::push_url` / `replace_url` ran reentrantly.
+        self.sync_live_page_url();
         for v in self.commit.virtuals.values_mut() { v.frame_begins(); }
         self.frame.cache_counts = crate::FrameCacheCounts::default();
         let (memo_hits0, memo_misses0) = self.commit.memo_counts();
@@ -318,6 +320,7 @@ impl RuntimeCore {
         // retargets them. Presenting waits for `step_motion`, so the frame is sampled and
         // built once.
         if catch_up > 0.0 { self.catch_up_motion(catch_up); }
+        self.step_keyboard_inset(catch_up + dt);
         self.motion.keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
         let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock) || self.pointer.mouse_long_press_deadline().is_some_and(|d| d <= self.clock);
@@ -327,7 +330,9 @@ impl RuntimeCore {
         let due_keymap = self.kbd.keymap.pending_due(self.clock);
         let due_paste = self.edit.paste_queue.pending_due(self.clock);
         self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_arena || due_help || due_repeat || due_keymap || due_paste, live_woke);
-        self.frame.drain_due_wakes(due);
+        if self.frame.drain_due_wakes(due) {
+            self.commit.dirty = true;
+        }
         self.fire_hover_delays();
         self.fire_press_repeat();
         self.fire_edge_scroll();
@@ -602,11 +607,12 @@ impl RuntimeCore {
         // What the commit or a `Tx::select_text` changed is heard next frame.
         let changes = self.selection_changes(app);
         self.frame.queue.extend(changes);
-        if self.needs_frame_interaction() {
-            self.update_interaction(None);
+        let interaction_changed = if self.needs_frame_interaction() {
+            self.update_interaction(None)
         } else {
             self.land_carried_interaction();
-        }
+            false
+        };
         #[cfg(test)]
         if let Some(publish) = tests::MID_FRAME.with(|hook| hook.borrow_mut().take()) { publish(); }
         // Poll and input can publish after the initial wake read without committing. When no
@@ -630,7 +636,7 @@ impl RuntimeCore {
         self.sync_app_drag_preview(app, self.commit.commits != commits0);
         let dt = if self.fit_frame_holds() { 0.0 } else { dt };
         let instant_scroll = tx.commit.snaps() || self.settled;
-        let frame_no_commit = !ran && !handler_ran && !pointer_hover && !drag_cancelled
+        let frame_no_commit = !ran && !handler_ran && !interaction_changed && !drag_cancelled
             && !ran_layout && !read_moved && !spell_marked
             && !live_animating && !live_size.relaid_out && !live_size.layout_reads_moved
             && !self.settled && self.commit.commits == commits0;
@@ -642,9 +648,9 @@ impl RuntimeCore {
             && !self.needs_commit()
             && !self.commit.relayout
             && !self.text.async_fallbacks_ready();
-        let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved;
+        let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();
         if self.paint.has_presenter() { animating |= self.step_retained_present_after_motion(); }
-        self.paint.fast.frame_quiet = false;
+        self.paint.fast.frame_quiet = false; self.pointer.moved_for_frame = false;
         self.paint.fast.frame_pixels_candidate = false;
         self.paint.fast.frame_active_shape_candidate = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {

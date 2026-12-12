@@ -637,6 +637,20 @@ pub(crate) struct ScrollEdges {
     pub(crate) x_wheel: bool,
     /// Explicit drag edge auto-scroll configuration (`None` = default for active payload drags).
     pub(crate) drag_auto_scroll: Option<DragAutoScroll>,
+    /// Horizontal overscroll behavior (`El::overscroll_behavior`, `El::overscroll_behavior_x`).
+    pub(crate) overscroll_x: OverscrollBehavior,
+    /// Vertical overscroll behavior (`El::overscroll_behavior`, `El::overscroll_behavior_y`).
+    pub(crate) overscroll_y: OverscrollBehavior,
+    /// Soft-keyboard dismissal policy on touch drags (`El::keyboard_dismiss_mode`).
+    pub(crate) keyboard_dismiss: KeyboardDismissMode,
+}
+
+impl ScrollEdges {
+    /// Configured [`OverscrollBehavior`] on `horizontal` (`true` = X, `false` = Y).
+    #[inline]
+    pub(crate) const fn overscroll(&self, horizontal: bool) -> OverscrollBehavior {
+        if horizontal { self.overscroll_x } else { self.overscroll_y }
+    }
 }
 
 /// The axes a scroll viewport moves on: `El::scroll` (vertical), `El::scroll_x`, `El::scroll_xy`.
@@ -661,12 +675,44 @@ impl ScrollAxes {
     }
 }
 
+mod keyboard_dismiss;
+pub use keyboard_dismiss::KeyboardDismissMode;
+
+mod overscroll;
+pub use overscroll::OverscrollBehavior;
+
 mod snap;
 pub use snap::*;
+
+/// Row index ranges currently visible in a virtual list's scroll viewport, reported to
+/// [`El::on_visible_rows_detail`] and [`El::on_visible_rows_detail_handler`].
+///
+/// Both ranges are measured against the list's scroll viewport after applying any active stuck
+/// leading/trailing sticky cover (such as [`El::sticky_top`] or [`El::sticky_bottom`]) combined
+/// via `max` with any explicit [`El::visible_rows_inset`] leading and trailing insets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisibleRows {
+    /// Index range of rows that overlap the inset viewport (including partially visible edge
+    /// rows). Empty ranges are normalized to `0..0`.
+    pub overlapping: std::ops::Range<usize>,
+    /// Index range of rows wholly contained within the inset viewport (within a 1 pt tolerance
+    /// for fractional scroll offsets). Always a sub-range of `overlapping`; empty when no row
+    /// fits completely inside the inset viewport (normalized to `0..0`).
+    pub fully_visible: std::ops::Range<usize>,
+}
+
+impl Default for VisibleRows {
+    #[inline]
+    fn default() -> Self {
+        Self { overlapping: 0..0, fully_visible: 0..0 }
+    }
+}
 
 pub(crate) type AtBottomFn = Rc<dyn Fn(crate::states::States<'_>, bool) -> bool>;
 pub(crate) type VisibleRowsFn =
     Rc<dyn Fn(crate::states::States<'_>, std::ops::Range<usize>) -> bool>;
+pub(crate) type VisibleRowsDetailFn =
+    Rc<dyn Fn(crate::states::States<'_>, VisibleRows) -> bool>;
 
 #[cfg(test)]
 #[path = "scroll_tests.rs"]

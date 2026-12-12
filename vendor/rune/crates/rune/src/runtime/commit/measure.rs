@@ -123,6 +123,9 @@ impl RuntimeCore {
     }
 
     pub(super) fn build_measurement<'a>(&'a mut self, mode: MeasureMode<'a>) -> (Measurement<'a>, &'a mut TextSystem) {
+        if self.sync_live_page_url() {
+            self.commit.set_state_unchanged(false);
+        }
         let window_size = self.cx_window_size();
         let (
             app, committing, hold_windows, full, content_sizing, content_limits,
@@ -143,7 +146,7 @@ impl RuntimeCore {
             ),
             MeasureMode::Light { app, content_sizing, content_limits } => (
                 app, true, false, false, content_sizing, content_limits,
-                cx::viewport::ViewportMetrics::from_window_size(window_size),
+                self.cx_viewport_metrics(),
                 None, None, empty_layout_rects(), false, true,
             ),
         };
@@ -152,7 +155,7 @@ impl RuntimeCore {
             caret, caret_read: false, window_size_read: false,
             wm_state: self.host.wm_state, wm_state_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
-            edr_headroom_read: false, app_drag_pointer, app_drag_read: 0,
+            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
@@ -174,9 +177,10 @@ impl RuntimeCore {
             frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
         });
         if !full {
-            (m.window_key, m.display_features, m.caption, m.server_resize_edges, m.system_languages) = (None, None, None, None, None);
+            (m.window_key, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None);
             (m.pointer_locked, m.keyboard_cues, m.caption_dark) = (false, false, false);
-            (m.titlebar_inset, m.keyboard_inset, m.safe_area, m.defaults) = (0.0, 0.0, [0.0; 4], cx::ViewDefaults::default());
+            (m.titlebar_inset, m.defaults) = (0.0, cx::ViewDefaults::default());
+            m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
         }
         (m, &mut self.text)
     }
@@ -196,13 +200,16 @@ impl Measurement<'_> {
         cx::CxCore {
             env: self.env,
             window_key: self.window_key.clone(),
+            current_url: self.current_url.clone(),
             a11y_active: self.a11y_active,
             a11y_read: Default::default(),
             titlebar_inset: self.titlebar_inset,
             chrome: self.chrome,
             maximized: self.maximized,
             full_screen: self.full_screen,
+            has_native_menubar: self.has_native_menubar,
             keep_awake: self.keep_awake,
+            system_chrome: self.system_chrome.clone(),
             window_backdrop: self.window_backdrop,
             window_backdrop_supported: self.window_backdrop_supported,
             renderer_kind: self.renderer_kind,
@@ -213,9 +220,15 @@ impl Measurement<'_> {
             system_contrast: self.system_contrast,
             system_increased_contrast: self.system_increased_contrast,
             system_text_scale: self.system_text_scale,
+            large_content_viewer_enabled: self.large_content_viewer_enabled,
             system_reduced_transparency: self.system_reduced_transparency,
+            system_bold_text: self.system_bold_text,
+            system_button_shapes: self.system_button_shapes,
+            system_differentiate_without_color: self.system_differentiate_without_color,
+            system_invert_colors: self.system_invert_colors,
             system_scroll_bars: self.system_scroll_bars,
             system_languages: self.system_languages.clone(),
+            system_hour_cycle: self.system_hour_cycle,
             system_reduced_motion: self.system_reduced_motion,
             pointer_locked: self.pointer_locked,
             pointer_mode: self.pointer_mode,
@@ -236,10 +249,19 @@ impl Measurement<'_> {
             app_drag_read: std::cell::Cell::new(0),
             safe_area: self.safe_area,
             keyboard_inset: self.keyboard_inset,
+            keyboard_inset_target: self.keyboard_inset_target,
+            keyboard_inset_read: self.keyboard_inset_read.clone(),
             popup_fallback_open: self.popup_fallback_open.clone(),
             keymap: self.keymap.clone(),
             edr_headroom: self.edr_headroom.clone(),
             edr_headroom_read: std::cell::Cell::new(false),
+            shader_statuses: self.shader_statuses.clone(),
+            shader_status_reads: Default::default(),
+            network_status: self.network_status.clone(),
+            network_status_read: std::cell::Cell::new(false),
+            clock_generation: self.clock_generation.clone(),
+            wall_now_ns: self.wall_now_ns.clone(),
+            wall_wake: std::cell::Cell::new(None),
             display_features: self.display_features.clone(),
             layout: self.layout_seen.clone(),
             layout_reads: Default::default(),
@@ -375,7 +397,9 @@ impl Measurement<'_> {
         reused.clear();
         self.memo.pending_scratch = pending;
         self.memo.reused_scratch = reused;
-        *self.layout = taffy;
+        if self.committing {
+            *self.layout = taffy;
+        }
     }
 
     /// Builds the app's custom panic fallback view (falling back to Rune's built-in recovery
@@ -427,7 +451,8 @@ impl Measurement<'_> {
             | (u32::from(self.window_backdrop.to_u8()) << 3)
             | (u32::from(self.renderer_kind.to_u8()) << 6)
             | (u32::from(self.window_backdrop_supported) << 25)
-            | (u32::from(self.pointer_mode.to_u8()) << 26);
+            | (u32::from(self.pointer_mode.to_u8()) << 26)
+            | (u32::from(self.has_native_menubar) << 31);
         [self.titlebar_inset.to_bits(), leading, trailing, height, top, flags]
     }
 
@@ -463,6 +488,7 @@ impl Measurement<'_> {
         Measured {
             kind: relayout::CommitKind::Rebuild,
             layout,
+            owns_layout: self.committing,
             nodes,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
@@ -474,6 +500,9 @@ impl Measurement<'_> {
             wm_state_read: Some(self.wm_state_read),
             primary_pointer_read: Some(self.primary_pointer_read),
             edr_headroom_read: Some(self.edr_headroom_read),
+            shader_status_reads: Some(self.shader_status_reads),
+            network_status_read: Some(self.network_status_read),
+            view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
             layout_reads: self.layout_reads,
             memo_flattened: Some(memo_pending),
@@ -574,11 +603,23 @@ impl Measurement<'_> {
             self.wm_state_read = cx.wm_state_read.get();
             self.primary_pointer_read = cx.primary_pointer_read.get();
             self.edr_headroom_read = cx.edr_headroom_read.get() || replayed.edr_headroom;
+            let mut shader_reads = cx.shader_status_reads.into_inner();
+            for hash in replayed.shader_statuses { cx::shader_status::note_shader_read(&mut shader_reads, hash); }
+            self.shader_status_reads = shader_reads;
+            self.network_status_read = cx.network_status_read.get() || replayed.network_status;
+            self.view_wall_wake = match (cx.wall_wake.get(), replayed.wall_wake) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.app_drag_read = cx.app_drag_read.get();
             self.layout_reads = cx.layout_reads.take();
             for read in replayed.layout { layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at); }
 
-            let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+            let mut taffy = if self.committing {
+                std::mem::replace(self.layout, LayoutEngine::with_capacity(0))
+            } else {
+                LayoutEngine::with_capacity(self.nodes.len().max(32))
+            };
             taffy.begin_commit();
             let mut nodes = std::mem::take(self.spare_nodes);
             nodes.clear();
@@ -670,6 +711,8 @@ pub(in crate::runtime) struct Window {
 pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) kind: relayout::CommitKind,
     pub(in crate::runtime) layout: LayoutEngine,
+    /// Whether `layout` was moved out of `CommitState::layout` and must be restored on discard.
+    pub(in crate::runtime) owns_layout: bool,
     pub(in crate::runtime) nodes: Vec<Node>,
     pub(in crate::runtime) reduced_motion: bool,
     pub(in crate::runtime) time_scale: f32,
@@ -681,6 +724,9 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) wm_state_read: Option<bool>,
     pub(in crate::runtime) primary_pointer_read: Option<bool>,
     pub(in crate::runtime) edr_headroom_read: Option<bool>,
+    pub(in crate::runtime) shader_status_reads: Option<Vec<u64>>,
+    pub(in crate::runtime) network_status_read: Option<bool>,
+    pub(in crate::runtime) view_wall_wake: Option<Option<i128>>,
     pub(in crate::runtime) app_drag_read: Option<AppDragCommitRead>,
     pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
     pub(in crate::runtime) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,

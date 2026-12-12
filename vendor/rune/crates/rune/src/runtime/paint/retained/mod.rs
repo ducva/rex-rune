@@ -26,6 +26,7 @@ pub(in crate::runtime::paint) mod keep;
 #[cfg(test)]
 mod keep_tests;
 mod pose;
+mod touch_pose;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod virtual_pose_gpu_tests;
@@ -199,12 +200,17 @@ impl RuntimeCore {
     /// `PaintKeep::keep_swap()` runs.
     #[inline]
     pub(in crate::runtime::paint) fn begin_retained_paint(&mut self) {
+        let mut swapped_base = false;
         if let Some(bridge) = self.paint.present.as_deref_mut() {
+            swapped_base = bridge.has_base_stream();
             bridge.begin_paint(
                 &mut self.instances,
                 &mut self.marks,
                 &mut self.hit.overlay_hits,
             );
+        }
+        if swapped_base {
+            self.paint.fast.invalidate_upload_prefix();
         }
     }
 

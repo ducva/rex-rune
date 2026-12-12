@@ -45,12 +45,14 @@ impl RuntimeCore {
                 || (j == root_idx && node.vis_flags.cache())
                 || (node.ime_cursor() && app_ime)
                 || node.is_portal_surface()
+                || crate::runtime::has_presented_3d(&self.scene, node)
             {
                 return true;
             }
             if let Some(vc) = node.vis.cold.get()
                 && (vc.backdrop_blur > 0.0
                     || vc.effect.is_some()
+                    || vc.web_image.is_some()
                     || vc.affine.is_some()
                     || vc.mask.is_some()
                     || vc.shader.is_some())

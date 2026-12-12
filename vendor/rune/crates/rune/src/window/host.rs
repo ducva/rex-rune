@@ -107,7 +107,7 @@ pub(crate) struct Host {
     /// `WindowHandle::set_aspect_ratio`), retained across native window recreation.
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(in crate::window) aspect_ratio: Option<(f32, f32)>,
-    /// Optional swap-chain frame latency (`App::frame_latency`, honoured on macOS and desktop Unix/Linux).
+    /// Optional swap-chain frame latency (`App::frame_latency`, honoured on macOS, Windows, and desktop Unix/Linux).
     pub(in crate::window) frame_latency: Option<u32>,
     /// Opt-in wide-color extended-range sRGB surface (`App::wide_color`).
     pub(in crate::window) wide_color: bool,
@@ -123,6 +123,7 @@ pub(crate) struct Host {
     pub(in crate::window) hooks: super::geometry::WindowHooks,
     pub(in crate::window) frame_reports: crate::frame::encoded::FrameReports,
     pub(in crate::window) observability: crate::frame::stage::HostObservability,
+    pub(in crate::window) gpu_telemetry: Option<Box<draw::gpu_telemetry::WindowGpuTelemetry>>,
     pub(in crate::window) frame_presented: crate::frame::presented::FramePresentReports,
     pub(in crate::window) after_presented: crate::frame::after_presented::AfterPresentedTracker,
     pub(in crate::window) wake: Waker,

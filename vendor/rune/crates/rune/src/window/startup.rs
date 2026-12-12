@@ -161,6 +161,13 @@ pub(super) struct Windows {
     pub(super) power_watch: crate::power::PowerWatch,
     /// Opt-in platform clipboard change watcher for `App::on_clipboard_change`.
     pub(super) clipboard_watch: crate::clipboard::watch::ClipboardWatch,
+    /// Desktop OS memory-pressure monitor driving `rest::low_memory()` and `App::on_memory_warning`.
+    pub(super) memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch,
+    /// Lazy desktop OS network reachability monitor driving `Cx::network_status` and `App::on_network_change`.
+    pub(super) network_watch: crate::platform::network::NetworkWatch,
+    /// Zero-polling OS wall-clock and time-zone watcher driving `App::on_clock_change` and
+    /// wall-clock deadline re-evaluation.
+    pub(super) clock_watch: crate::clock::ClockWatch,
     /// Wayland `ext_session_lock_v1` lifecycle controller (reports `Unsupported` off Wayland).
     pub(super) session_lock: session_lock::SessionLockController,
     /// Front-to-back host focus/open order for cross-window in-app drag z-order fallback.
@@ -252,6 +259,10 @@ impl Windows {
             app_events::sync_quit_request_hooks(&self.hosts);
             self.power_watch.sync(&self.hosts, &self.proxy);
             self.clipboard_watch.sync(&self.hosts, &self.proxy);
+            self.network_watch.sync(&self.hosts, &self.proxy);
+            if let Some(status) = self.network_watch.latest() {
+                self.network_status(event_loop, status);
+            }
         }
     }
 

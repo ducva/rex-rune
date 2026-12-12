@@ -75,6 +75,8 @@ impl RuntimeCore {
             | Action::AnimComplete { path: Some(p), .. }
             | Action::FarFromBottom(p, _)
             | Action::VisibleRows(p, _)
+            | Action::FullyVisibleRows(p, _)
+            | Action::VisibleRowsDetail(p, _)
             | Action::Layout(p, _)
             | Action::ScreenLayout(p, _)
             | Action::DrawnLayout(p, ..)
@@ -86,6 +88,7 @@ impl RuntimeCore {
             | Action::Press(p, ..)
             | Action::DoublePress(p, ..)
             | Action::MiddlePress(p, _)
+            | Action::ModifiedPress(p, ..)
             | Action::AnyPress(p, ..)
             | Action::Link(p, ..)
             | Action::LinkSecondary(p, ..)
@@ -106,6 +109,7 @@ impl RuntimeCore {
             }
             Action::GestureArena(ev) => self.path_local_only(&ev.path),
             Action::HandleDrag(..) => self.focused_input_local_only(),
+            Action::TextDrag(d) => self.path_local_only(&d.source_path) && self.path_local_only(&d.target_path),
             _ => false,
         }
     }
@@ -168,6 +172,8 @@ impl Action {
             | Action::Visible(..)
             | Action::Intersection(..)
             | Action::VisibleRows(..)
+            | Action::FullyVisibleRows(..)
+            | Action::VisibleRowsDetail(..)
             | Action::AtBottom(..)
             | Action::ScrollSnap(..)
             | Action::GrowthSettled(..)
@@ -200,6 +206,7 @@ impl Action {
             | Action::Press(..)
             | Action::DoublePress(..)
             | Action::MiddlePress(..)
+            | Action::ModifiedPress(..)
             | Action::AnyPress(..)
             | Action::Link(..)
             | Action::LinkSecondary(..)
@@ -234,6 +241,7 @@ impl Action {
             | Action::Focus(..)
             | Action::FieldMenu(..)
             | Action::HandleDrag(..)
+            | Action::TextDrag(..)
             | Action::Blur
             | Action::A11y(..) => true,
         }
@@ -450,6 +458,7 @@ pub(in crate::runtime) fn live_only_handler(action: &Action) -> Option<&'static 
         Action::Press(..) => "on_press",
         Action::DoublePress(..) => "on_double_press",
         Action::MiddlePress(..) => "on_middle_press",
+        Action::ModifiedPress(..) => "on_press_with",
         Action::AnyPress(..) => "on_any_press",
         Action::Link(..) => "on_link",
         Action::LinkSecondary(..) => "on_link_secondary",
@@ -503,6 +512,7 @@ pub(in crate::runtime) fn action_path(action: &Action) -> Option<&str> {
         | Action::Press(path, ..)
         | Action::DoublePress(path, ..)
         | Action::MiddlePress(path, ..)
+        | Action::ModifiedPress(path, ..)
         | Action::AnyPress(path, ..)
         | Action::Link(path, ..)
         | Action::LinkSecondary(path, ..)
@@ -541,6 +551,8 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::GrowthSettled(..) => "on_growth_settled",
         Action::FarFromBottom(..) => "on_far_from_bottom",
         Action::VisibleRows(..) => "on_visible_rows",
+        Action::FullyVisibleRows(..) => "on_fully_visible_rows",
+        Action::VisibleRowsDetail(..) => "on_visible_rows_detail",
         Action::Files(_) => "on_drop_files",
         Action::AppDrag(_) => "on_payload_drop",
         Action::Ime(_)
@@ -564,6 +576,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::SubtreeCapture(..) => "a `capture_subtree` callback",
         Action::FieldMenu(..) => "a field menu",
         Action::HandleDrag(..) => "a selection handle drag",
+        Action::TextDrag(..) => "a text selection drag",
         Action::A11y(..) => "an accessibility action",
         Action::WindowFocus(_)
         | Action::DrawnLayout(..)
@@ -580,6 +593,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         | Action::Press(..)
         | Action::DoublePress(..)
         | Action::MiddlePress(..)
+        | Action::ModifiedPress(..)
         | Action::AnimComplete { .. }
         | Action::AnyPress(..)
         | Action::Link(..)
@@ -614,6 +628,8 @@ pub(super) fn stall_path(action: &Action) -> Option<&str> {
         | Action::GrowthSettled(path)
         | Action::FarFromBottom(path, _)
         | Action::VisibleRows(path, _)
+        | Action::FullyVisibleRows(path, _)
+        | Action::VisibleRowsDetail(path, _)
         | Action::Layout(path, _)
         | Action::ScreenLayout(path, _)
         | Action::Focus(path, ..)

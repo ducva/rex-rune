@@ -52,6 +52,21 @@ impl AnyHost for OverlayHost {
         self.core.wake_deadline(self.app.rt())
     }
 
+    fn clock_change(&mut self, _event_loop: &ActiveEventLoop, kind: crate::ClockChangeKind) {
+        if self.core.shared.is_closed() || self.core.poll_terminal_gpu_loss(&mut *self.app) {
+            return;
+        }
+        self.app.with_driver(&mut |core, driver| {
+            core.notify_clock_change_with_driver(driver, kind);
+        });
+        self.core.dirty = true;
+        if self.core.presence.shown()
+            && let Some(w) = self.core.live_window()
+        {
+            w.request_redraw();
+        }
+    }
+
     #[cfg(any(
         target_os = "windows",
         all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
@@ -160,7 +175,10 @@ impl AnyHost for OverlayHost {
             // swap-chain and GPU liveness on the next `about_to_wait` turn after a timeout. It
             // waited from a turn `frame::turn` said had a frame to draw, and that turn left
             // `dirty` and `idle` as they were, so the gate still does.
-            let _ = live.slot.came_back(ticket);
+            let outcome = live.slot.came_back(ticket);
+            if outcome == crate::window::slot::CameBack::RecreateSurface {
+                self.core.recreate_stalled_surface(&mut *self.app);
+            }
         }
         #[cfg(target_os = "macos")]
         if matches!(event, WakeEvent::DisplayTick(_)) {

@@ -2130,7 +2130,7 @@ test('takeTouchTimestamp captures PointerEvent.timeStamp in FIFO order, expands 
     }
 });
 
-test('scheduleTouchHoldConfirm uses background postTask, re-yields up to 2 turns on isInputPending, and cancels cleanly', async () => {
+test('scheduleTouchHoldConfirm uses user-visible postTask, re-yields up to 2 turns on isInputPending, and cancels cleanly', async () => {
     const { events, h } = setup();
     const origScheduler = globalThis.scheduler;
     const origNav = globalThis.navigator;
@@ -2172,7 +2172,7 @@ test('scheduleTouchHoldConfirm uses background postTask, re-yields up to 2 turns
         pendingChecks = 5;
         bridge.scheduleTouchHoldConfirm(h, 42);
         assert.equal(tasks.length, 1);
-        assert.equal(tasks[0].opts.priority, 'background');
+        assert.equal(tasks[0].opts.priority, 'user-visible');
         tasks[0].run();
         assert.equal(events.length, 0);
         assert.equal(tasks.length, 2);
@@ -2344,7 +2344,7 @@ test('keydown forwards BrowserBack and BrowserForward and prevents default only 
     }
 });
 
-test('scheduleTouchHoldConfirm waits two animation frames before confirming so pointerup delivered after raf1 cancels the hold', () => {
+test('scheduleTouchHoldConfirm waits two animation frames plus user-visible task so post-stall pointerup after raf1 cancels the hold', () => {
     const { events, h } = setup();
     const origRAF = globalThis.requestAnimationFrame;
     const origCAF = globalThis.cancelAnimationFrame;
@@ -2394,12 +2394,12 @@ test('scheduleTouchHoldConfirm waits two animation frames before confirming so p
     try {
         // Reproduce the measured Chromium post-stall order:
         // 1. Stale rAF schedules confirmation.
-        // 2. Background tasks + raf1 + post-raf1 tasks all run with isInputPending() === false.
+        // 2. Tasks + raf1 + post-raf1 tasks all run with isInputPending() === false.
         // 3. Waiting pointerup arrives AFTER raf1 and calls cancelTouchHoldConfirm(h).
         // 4. raf2 + trailing tasks run: touch_hold_confirm must NOT have fired.
         bridge.scheduleTouchHoldConfirm(h, 99);
         flushTasks();
-        assert.deepEqual(events, [], 'must not confirm on a background task before raf1');
+        assert.deepEqual(events, [], 'must not confirm before raf1');
         flushOneRaf(); // raf1 (overdue post-stall frame)
         flushTasks();
         assert.deepEqual(events, [], 'must not confirm after only raf1 before fresh post-stall raf2');
@@ -2411,12 +2411,14 @@ test('scheduleTouchHoldConfirm waits two animation frames before confirming so p
         flushTasks();
         assert.deepEqual(events, []);
 
-        // Genuine hold (no pointerup): confirms after raf1 -> raf2 -> background task.
+        // Genuine hold (no pointerup): confirms after raf1 -> raf2 -> user-visible task.
         bridge.scheduleTouchHoldConfirm(h, 100);
         flushOneRaf(); // raf1
         assert.deepEqual(events, []);
         flushOneRaf(); // raf2
-        assert.deepEqual(events, [], 'must wait for trailing background task after raf2');
+        assert.equal(tasks.length, 1);
+        assert.equal(tasks[0].opts.priority, 'user-visible');
+        assert.deepEqual(events, [], 'must wait for trailing user-visible task after raf2');
         flushTasks();
         assert.deepEqual(events, [{ kind: 'touch_hold_confirm', attempt: 100 }]);
         assert.equal(rafs.size, 0);
@@ -3322,6 +3324,96 @@ test('syncVisualViewport shifts covered focused fields above the keyboard withou
             bridge.syncCaret(ctx.h, 24, 520, 2, 24);
             bridge.syncVisualViewport(ctx.h, 0, 362, 699);
             assert.equal(ctx.canvas.style.transform || '', '');
+        } finally {
+            bridge.destroy(ctx.h);
+        }
+    }
+});
+
+test('syncVisualViewport with appHandlesKeyboard keeps translateY=0 across offsetTop and resets window.scrollY drift safely', () => {
+    const { doc, win, body, canvas, h } = setup({ coarsePointer: true });
+    const cpu = doc.createElement('canvas');
+    cpu.setAttribute('data-rune-cpu', '');
+    body.insertBefore(cpu, canvas);
+    const scrollCalls = [];
+    let nestedScroll = false;
+    win.scrollY = 0;
+    win.scrollTo = (x, y) => {
+        scrollCalls.push([x, y]);
+        // Simulate a browser dispatching a synchronous scroll event while scrollY is still non-zero:
+        // the re-entrancy guard must prevent a scroll-event loop.
+        if (nestedScroll) {
+            win.dispatchEvent({ type: 'scroll' });
+        }
+        win.scrollY = y;
+    };
+    try {
+        // Focus bottom field covered by keyboard.
+        bridge.sync(h, 'composer', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+        bridge.syncCaret(h, 24, 520, 2, 24);
+
+        // Legacy mode (appHandlesKeyboard = false) shifts canvas upward and ignores window scroll.
+        win.scrollY = 44;
+        win.dispatchEvent({ type: 'scroll' });
+        bridge.syncVisualViewport(h, 0, 362, 699, false);
+        assert.equal(h.keyboardShiftY, 198);
+        assert.equal(canvas.style.transform, 'translate3d(0, -198px, 0)');
+        assert.equal(scrollCalls.length, 0);
+
+        // Switching to appHandlesKeyboard = true clears upward keyboardShiftY immediately,
+        // keeps translateY = 0, and resets iOS accessory-bar window.scrollY drift.
+        bridge.syncVisualViewport(h, 0, 362, 699, true);
+        assert.equal(h.keyboardShiftY, 0);
+        assert.equal(canvas.style.transform, '');
+        assert.equal(cpu.style.transform, '');
+        assert.equal(h.a11y.style.transform, '');
+        assert.equal(h.textarea.style.top, '520px');
+        assert.deepEqual(scrollCalls, [[0, 0]]);
+        assert.equal(win.scrollY, 0);
+
+        // Sub-pixel scrollY noise (<= 0.5px) is ignored by the deadband.
+        scrollCalls.length = 0;
+        win.scrollY = 0.4;
+        win.dispatchEvent({ type: 'scroll' });
+        bridge.syncVisualViewport(h, 0, 362, 699, true);
+        assert.deepEqual(scrollCalls, []);
+
+        // Scroll-only Safari drift (window scroll event without visualViewport resize) resets via
+        // window.scrollTo(0, 0), and synchronous nested scroll events do not loop.
+        nestedScroll = true;
+        win.scrollY = 24;
+        win.dispatchEvent({ type: 'scroll' });
+        assert.deepEqual(scrollCalls, [[0, 0]]);
+        assert.equal(win.scrollY, 0);
+        nestedScroll = false;
+
+        // Even with Safari visualViewport.offsetTop = 24, appHandlesKeyboard keeps translateY = 0
+        // so the canvas stays 1:1 with Cx::visible_viewport(), Cx::keyboard_inset(), and El::anchored.
+        bridge.syncVisualViewport(h, 24, 386, 699, true);
+        assert.equal(h.keyboardShiftY, 0);
+        assert.equal(canvas.style.transform, '');
+        assert.equal(cpu.style.transform, '');
+        assert.equal(h.a11y.style.transform, '');
+        assert.equal(h.textarea.style.top, '520px');
+    } finally {
+        bridge.destroy(h);
+        cpu.remove();
+    }
+
+    // Embedded and page modes never reset window.scrollY or overwrite canvas transform.
+    for (const opts of [{ embedded: true }, { page: true }]) {
+        const ctx = setup(opts);
+        const calls = [];
+        ctx.win.scrollY = 120;
+        ctx.win.scrollTo = (x, y) => calls.push([x, y]);
+        try {
+            bridge.sync(ctx.h, 'f', 'abc', 0, 3, 3, false);
+            bridge.syncCaret(ctx.h, 24, 520, 2, 24);
+            bridge.syncVisualViewport(ctx.h, 24, 386, 699, true);
+            ctx.win.dispatchEvent({ type: 'scroll' });
+            assert.equal(ctx.canvas.style.transform || '', '');
+            assert.deepEqual(calls, []);
         } finally {
             bridge.destroy(ctx.h);
         }
@@ -4530,6 +4622,115 @@ test('syncA11y and focusA11y mirror, patch, and clear aria-current on mirror nod
     }
 });
 
+test('syncA11y and focusA11y mirror, update, and clear aria-sort, aria-keyshortcuts, aria-rowspan, and aria-colspan', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'div', o: 'table', p: '#0/tbl', r: [0, 0, 400, 120], rc: 4, cc: 4 },
+            { k: 'group', g: 'div', o: 'columnheader', p: '#0/tbl/hdr', a: 0, r: [0, 0, 120, 24], t: 'Name', so: 'ascending', ks: 'Ctrl+S' },
+            { k: 'group', g: 'div', o: 'cell', p: '#0/tbl/merged', a: 0, r: [0, 24, 160, 48], t: 'Wages', ri: 1, ci: 1, rs: 2, cs: 3 },
+            { k: 'group', g: 'div', o: 'cell', p: '#0/tbl/plain', a: 0, r: [160, 24, 80, 24], t: 'Total', ri: 1, ci: 4 },
+            { k: 'button', p: '#0/save', r: [0, 80, 80, 28], t: 'Save', ks: 'Ctrl+S' },
+        ]));
+        const hdr = h.a11yNodes.get('div:#0/tbl/hdr');
+        const merged = h.a11yNodes.get('div:#0/tbl/merged');
+        const plain = h.a11yNodes.get('div:#0/tbl/plain');
+        const save = h.a11yNodes.get('button:#0/save');
+        assert.equal(hdr.getAttribute('aria-sort'), 'ascending');
+        assert.equal(hdr.getAttribute('aria-keyshortcuts'), 'Ctrl+S');
+        assert.equal(merged.getAttribute('aria-rowspan'), '2');
+        assert.equal(merged.getAttribute('aria-colspan'), '3');
+        assert.equal(save.getAttribute('aria-keyshortcuts'), 'Ctrl+S');
+        assert.equal(plain.getAttribute('aria-sort'), null);
+        assert.equal(plain.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(plain.getAttribute('aria-rowspan'), null);
+        assert.equal(plain.getAttribute('aria-colspan'), null);
+
+        // Incremental patch updates all four attributes.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', g: 'div', o: 'columnheader', p: '#0/tbl/hdr', r: [0, 0, 120, 24], t: 'Name', so: 'descending', ks: 'Meta+S' },
+                { k: 'group', g: 'div', o: 'cell', p: '#0/tbl/merged', r: [0, 24, 160, 48], t: 'Wages', ri: 1, ci: 1, rs: 3, cs: 4 },
+                { k: 'button', p: '#0/save', r: [0, 80, 80, 28], t: 'Save', ks: 'Meta+S' },
+            ],
+        }));
+        assert.equal(hdr.getAttribute('aria-sort'), 'descending');
+        assert.equal(hdr.getAttribute('aria-keyshortcuts'), 'Meta+S');
+        assert.equal(merged.getAttribute('aria-rowspan'), '3');
+        assert.equal(merged.getAttribute('aria-colspan'), '4');
+        assert.equal(save.getAttribute('aria-keyshortcuts'), 'Meta+S');
+
+        // Incremental patch omitting all four removes their DOM attributes.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', g: 'div', o: 'columnheader', p: '#0/tbl/hdr', r: [0, 0, 120, 24], t: 'Name' },
+                { k: 'group', g: 'div', o: 'cell', p: '#0/tbl/merged', r: [0, 24, 160, 48], t: 'Wages', ri: 1, ci: 1 },
+                { k: 'button', p: '#0/save', r: [0, 80, 80, 28], t: 'Save' },
+            ],
+        }));
+        assert.equal(hdr.getAttribute('aria-sort'), null);
+        assert.equal(hdr.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(merged.getAttribute('aria-rowspan'), null);
+        assert.equal(merged.getAttribute('aria-colspan'), null);
+        assert.equal(save.getAttribute('aria-keyshortcuts'), null);
+
+        // Focus proxy mirrors, updates, and clears all four attributes.
+        bridge.focusA11y(h, JSON.stringify({ o: 'columnheader', t: 'Name', so: 'ascending', ks: 'Ctrl+S', rs: 2, cs: 3 }));
+        let proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('aria-sort'), 'ascending');
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), 'Ctrl+S');
+        assert.equal(proxy.getAttribute('aria-rowspan'), '2');
+        assert.equal(proxy.getAttribute('aria-colspan'), '3');
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'columnheader', t: 'Name', so: 'descending', ks: 'Meta+S', rs: 3, cs: 4 }));
+        proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('aria-sort'), 'descending');
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), 'Meta+S');
+        assert.equal(proxy.getAttribute('aria-rowspan'), '3');
+        assert.equal(proxy.getAttribute('aria-colspan'), '4');
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'columnheader', t: 'Name' }));
+        proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('aria-sort'), null);
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(proxy.getAttribute('aria-rowspan'), null);
+        assert.equal(proxy.getAttribute('aria-colspan'), null);
+
+        // Focused text input mirrors and clears aria-keyshortcuts, including when transitioning
+        // to an active descendant without a shortcut (or with its own proxy shortcut).
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Search', ks: 'Control+K' }));
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), 'Control+K');
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'First result', f: 'Search', fac: 'list' }));
+        proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('role'), 'option');
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), null);
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Command', ks: 'Meta+K' }));
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), 'Meta+K');
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Run', f: 'Command', ks: 'Enter' }));
+        proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), 'Enter');
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), null);
+
+        h.field = h.input;
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Filter', ks: 'Control+F' }));
+        assert.equal(h.input.getAttribute('aria-keyshortcuts'), 'Control+F');
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Match', f: 'Filter' }));
+        assert.equal(h.input.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(h.focusProxies[h.focusTurn].getAttribute('aria-keyshortcuts'), null);
+        h.field = h.textarea;
+
+        bridge.focusA11y(h, '');
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(h.input.getAttribute('aria-keyshortcuts'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('syncA11y renders custom accessibility actions as non-tabbable buttons that dispatch a11y_custom', () => {
     const { h, events: sent } = setup({ page: true });
     try {
@@ -5070,6 +5271,106 @@ test('openFilePicker handles open, multi-select, cancel, read, and save-download
         } finally {
             URL.createObjectURL = origCreateObj;
             URL.revokeObjectURL = origRevokeObj;
+            h.send = origSend;
+        }
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('readPickedFileRange slices Blob without reading the whole file', async () => {
+    const { doc, events, h } = setup();
+    try {
+        let clickedInput = null;
+        const origCreate = doc.createElement;
+        doc.createElement = tag => {
+            const node = origCreate.call(doc, tag);
+            node.click = () => { clickedInput = node; };
+            return node;
+        };
+        const payload = new Uint8Array(64);
+        for (let i = 0; i < payload.length; i++) payload[i] = i;
+        const slices = [];
+        const makeRangeFile = (name) => ({
+            name,
+            size: payload.length,
+            async arrayBuffer() {
+                throw new Error('whole-file arrayBuffer() must not be called by readPickedFileRange');
+            },
+            slice(start, end) {
+                slices.push([start, end]);
+                const sub = payload.slice(start, end);
+                return { async arrayBuffer() { return sub.buffer; } };
+            },
+        });
+
+        let claimedIds = [];
+        const origSend = h.send;
+        h.send = (ev, after) => {
+            events.push(ev);
+            if (ev.files) {
+                for (const f of ev.files) {
+                    assert.equal(bridge.claimPickedFile(f.id), true);
+                    claimedIds.push(f.id);
+                }
+            }
+            after?.();
+        };
+        try {
+            bridge.openFilePicker(h, 19, 'open', false, '[]', '');
+            clickedInput.files = [makeRangeFile('large.bin')];
+            clickedInput.dispatchEvent({ type: 'change' });
+            const id = claimedIds[0];
+
+            // Offset 0, mid-file, extending past EOF, at/past EOF, and len == 0.
+            assert.deepEqual(await bridge.readPickedFileRange(id, 0, 5), payload.slice(0, 5));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 10, 20), payload.slice(10, 20));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 58, 128), payload.slice(58, 64));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 64, 80), new Uint8Array(0));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 200, 220), new Uint8Array(0));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 10, 10), new Uint8Array(0));
+
+            // Sequential multi-chunk streaming reproduces the entire file.
+            const assembled = [];
+            for (let off = 0; ; ) {
+                const chunk = await bridge.readPickedFileRange(id, off, off + 13);
+                if (!chunk.length) break;
+                assembled.push(...chunk);
+                off += chunk.length;
+            }
+            assert.deepEqual(new Uint8Array(assembled), payload);
+            assert.ok(slices.length > 0, 'readPickedFileRange should use Blob.slice');
+
+            // Invalid / unsafe integer bounds throw RangeError.
+            await assert.rejects(() => bridge.readPickedFileRange(id, -1, 5), RangeError);
+            await assert.rejects(() => bridge.readPickedFileRange(id, 10, 5), RangeError);
+            await assert.rejects(() => bridge.readPickedFileRange(id, Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER + 4), RangeError);
+
+            bridge.releasePickedFile(id);
+            assert.equal(await bridge.readPickedFileRange(id, 0, 4), undefined);
+
+            // FSA save handle slices via getFile().slice(start, end).
+            globalThis.showSaveFilePicker = async () => ({
+                name: 'fsa.bin',
+                async getFile() { return makeRangeFile('fsa.bin'); },
+            });
+            try {
+                claimedIds = [];
+                bridge.openFilePicker(h, 20, 'save', false, '[]', 'fsa.bin');
+                await new Promise(r => setTimeout(r, 0));
+                assert.deepEqual(await bridge.readPickedFileRange(claimedIds[0], 4, 12), payload.slice(4, 12));
+                bridge.releasePickedFile(claimedIds[0]);
+            } finally {
+                delete globalThis.showSaveFilePicker;
+            }
+
+            // Fallback download-only save handle rejects ranged reads as write-only.
+            claimedIds = [];
+            bridge.openFilePicker(h, 201, 'save', false, '[]', 'dl.bin');
+            await Promise.resolve();
+            await assert.rejects(() => bridge.readPickedFileRange(claimedIds[0], 0, 4), /write-only/);
+            bridge.releasePickedFile(claimedIds[0]);
+        } finally {
             h.send = origSend;
         }
     } finally {
@@ -8436,5 +8737,996 @@ test('touch telemetry Float64Array ring buffer preserves interleaved multi-touch
     } finally {
         Object.defineProperty(globalThis, 'performance', { value: origPerf, configurable: true });
         bridge.destroy(h);
+    }
+});
+
+test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z-index without reparenting iframes, and hides on unmount', () => {
+    const { h, doc } = setup();
+    try {
+        // Lazy layer creation: empty sync creates no DOM layer.
+        bridge.syncNativeViews(h, '[]');
+        assert.equal(h.nativeViews, null);
+
+        const makeSlot = id => {
+            const clipEl = doc.createElement('div');
+            clipEl.setAttribute('data-rune-native-view-id', String(id));
+            const containerEl = doc.createElement('div');
+            containerEl.setAttribute('data-rune-native-view-container', '');
+            clipEl.insertBefore(containerEl, null);
+            const iframe = doc.createElement('iframe');
+            containerEl.insertBefore(iframe, null);
+            return { clipEl, containerEl, iframe };
+        };
+
+        const slotA = makeSlot(1);
+        const slotB = makeSlot(2);
+        bridge.attachNativeView(h, '1', slotA.clipEl, slotA.containerEl);
+        bridge.attachNativeView(h, '2', slotB.clipEl, slotB.containerEl);
+
+        assert.ok(h.nativeViews, 'nativeViews layer must be created');
+        assert.equal(h.nativeViews.getAttribute('data-rune-native-views'), '');
+        assert.ok(h.nativeViews.style.cssText.includes('pointer-events:none'));
+        assert.ok(h.nativeViews.style.cssText.includes('z-index:2'));
+        assert.ok(h.nativeViewStyle, 'container auto-sizing style rule must be installed');
+        const bodyKids = doc.body.children;
+        assert.ok(bodyKids.indexOf(h.nativeViews) > bodyKids.indexOf(h.a11y), 'nativeViews must follow a11y in DOM order');
+
+        const cp = "path(evenodd, 'M0 0H200V95H0Z M20 10H80V40H20Z')";
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '1', c: [10, 0, 200, 95], i: [0, -25, 200, 120], r: 12, o: 0.85, cp, z: 1 },
+            { id: '2', c: [40, 50, 160, 80], i: [0, 0, 160, 80], in: true, z: 2 },
+        ]));
+
+        assert.ok(slotA.clipEl.style.cssText.includes('left:10px;top:0px;width:200px;height:95px'));
+        assert.ok(slotA.clipEl.style.cssText.includes('display:block;visibility:visible;pointer-events:auto;z-index:1'));
+        assert.ok(slotA.clipEl.style.cssText.includes('opacity:0.85'));
+        assert.ok(slotA.clipEl.style.cssText.includes(`clip-path:${cp}`));
+        assert.equal(slotA.clipEl.inert, false);
+        assert.ok(slotA.containerEl.style.cssText.includes('left:0px;top:-25px;width:200px;height:120px'));
+        assert.ok(slotA.containerEl.style.cssText.includes('border-radius:12px'));
+
+        assert.ok(slotB.clipEl.style.cssText.includes('pointer-events:none;z-index:2'));
+        assert.equal(slotB.clipEl.inert, true);
+        assert.ok(slotB.containerEl.style.cssText.includes('pointer-events:none'));
+
+        // Reordering z-index flips stacking via CSS z-index WITHOUT moving iframe wrappers in DOM.
+        let moves = 0;
+        const origInsert = h.nativeViews.insertBefore.bind(h.nativeViews);
+        h.nativeViews.insertBefore = (node, ref) => { moves += 1; return origInsert(node, ref); };
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '2', c: [40, 50, 160, 80], i: [0, 0, 160, 80], occ: true, cp: 'inset(50%)', z: 1 },
+            { id: '1', c: [10, 0, 200, 95], i: [0, -25, 200, 120], r: 12, z: 2 },
+        ]));
+        assert.equal(moves, 0, 'z-order changes must never reparent live iframe wrappers');
+        assert.ok(slotA.clipEl.style.cssText.includes('z-index:2'));
+        assert.ok(slotB.clipEl.style.cssText.includes('visibility:hidden;pointer-events:none;z-index:1'));
+        assert.ok(slotB.clipEl.style.cssText.includes('clip-path:inset(50%)'));
+        assert.equal(slotB.clipEl.inert, true);
+
+        // Keyboard shift translates nativeViews alongside canvas, a11y, and webImages.
+        bridge.sync(h, 'field', 'abc', 0, 3, 3, false);
+        bridge.syncCaret(h, 20, 420, 2, 20);
+        bridge.syncVisualViewport(h, 0, 300, 600);
+        assert.ok(h.nativeViews.style.transform.includes('translate3d(0, -'), 'keyboard shift must translate nativeViews');
+
+        // Empty sync hides slots (preserving parent attachment for in_window() and iframe state).
+        bridge.syncNativeViews(h, '[]');
+        assert.ok(slotA.clipEl.style.cssText.includes('display:none'));
+        assert.equal(slotA.clipEl.parentElement, h.nativeViews);
+        assert.equal(slotA.clipEl.inert, true);
+
+        // Detach removes layer, style, and sentinels while preserving app-owned container and iframe.
+        bridge.detachNativeViews(h);
+        assert.equal(h.nativeViews, null);
+        assert.equal(h.nativeViewStyle, null);
+        assert.equal(slotA.clipEl.parentElement, null);
+        assert.equal(slotA.iframe.parentElement, slotA.containerEl);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('nativeViews focus handoff handles Enter, Refused, ClickedIn, iframe blur, TabbedOut, Reclaim, and external blur', async () => {
+    const { h, doc, win, canvas, events } = setup();
+    try {
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '7');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        const firstInput = doc.createElement('input');
+        firstInput.type = 'text';
+        const lastButton = doc.createElement('button');
+        containerEl.insertBefore(firstInput, null);
+        containerEl.insertBefore(lastButton, null);
+        clipEl.insertBefore(containerEl, null);
+
+        bridge.attachNativeView(h, '7', clipEl, containerEl);
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
+        ]));
+
+        // 1. Forward Enter focuses first focusable child and emits `entered`.
+        events.length = 0;
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'enter', id: '7', backward: false, seq: 11 }));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, firstInput);
+        assert.equal(bridge.hasNativeViewFocus(h), true);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'entered', id: '7', seq: 11 }],
+        );
+
+        // 2. Internal Tab from firstInput does NOT emit tabbed_out; Shift+Tab at firstInput DOES.
+        events.length = 0;
+        let prevented = false;
+        h.nativeViews.dispatchEvent({ type: 'keydown', target: firstInput, key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+        assert.equal(prevented, false);
+        assert.equal(events.filter(e => e.kind === 'native_view_focus').length, 0);
+
+        h.nativeViews.dispatchEvent({ type: 'keydown', target: firstInput, key: 'Tab', shiftKey: true, preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'tabbed_out', id: '7', backward: true }],
+        );
+
+        // 3. Backward Enter focuses last focusable child (`lastButton`), and forward Tab exits.
+        events.length = 0;
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'enter', id: '7', backward: true, seq: 12 }));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, lastButton);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'entered', id: '7', seq: 12 }],
+        );
+
+        events.length = 0;
+        prevented = false;
+        h.nativeViews.dispatchEvent({ type: 'keydown', target: lastButton, key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'tabbed_out', id: '7', backward: false }],
+        );
+
+        // 4. Reclaim restores DOM focus back to the Rune canvas.
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'reclaim', id: '7' }));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, canvas);
+        assert.equal(bridge.hasNativeViewFocus(h), false);
+
+        // 5. Direct user click-in (`focusin`) reports `clicked_in` and arms Tab sentinels.
+        events.length = 0;
+        firstInput.focus();
+        h.nativeViews.dispatchEvent({ type: 'focusin', target: firstInput });
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'clicked_in', id: '7' }],
+        );
+        const slot = h.nativeViewSlots.get('7');
+        assert.equal(slot.startSentinel.tabIndex, 0);
+        assert.equal(slot.endSentinel.tabIndex, 0);
+
+        // Landing on end sentinel (cross-origin iframe Tab exit) emits `tabbed_out` forward.
+        events.length = 0;
+        h.nativeViews.dispatchEvent({ type: 'focusin', target: slot.endSentinel });
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'tabbed_out', id: '7', backward: false }],
+        );
+        assert.equal(slot.endSentinel.tabIndex, -1);
+
+        // 6. Cross-origin iframe click-in via window blur with document.activeElement === iframe.
+        const iframe = doc.createElement('iframe');
+        containerEl.insertBefore(iframe, null);
+        events.length = 0;
+        doc.activeElement = iframe;
+        win.dispatchEvent({ type: 'blur' });
+        await Promise.resolve();
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'clicked_in', id: '7' }],
+        );
+
+        // 7. Going inert while focused reclaims focus back to canvas even if inert drops focus to body.
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], in: true, z: 1 },
+        ]));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, canvas);
+
+        // 8. Entering an inert slot emits `refused`.
+        events.length = 0;
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'enter', id: '7', backward: false, seq: 13 }));
+        await Promise.resolve();
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'refused', id: '7', seq: 13 }],
+        );
+
+        // 9. Focus leaving hosted DOM to an external host element emits `blurred` and Reclaim does NOT steal host focus.
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
+        ]));
+        const hostInput = doc.createElement('input');
+        doc.body.append(hostInput);
+        firstInput.focus();
+        h.nativeViews.dispatchEvent({ type: 'focusin', target: firstInput });
+        events.length = 0;
+        hostInput.focus();
+        h.nativeViews.dispatchEvent({ type: 'focusout', target: firstInput, relatedTarget: hostInput });
+        await Promise.resolve();
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'blurred', id: '7' }],
+        );
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'reclaim', id: '7' }));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, hostInput, 'reclaim must not steal focus from external host element');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('nativeViews large form (>256 focusable inputs) does not exit Tab early and enters last input backward', async () => {
+    const { h, doc, events } = setup();
+    try {
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '9');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        const inputs = [];
+        for (let i = 0; i < 300; i++) {
+            const inp = doc.createElement('input');
+            inp.type = 'text';
+            containerEl.insertBefore(inp, null);
+            inputs.push(inp);
+        }
+        clipEl.insertBefore(containerEl, null);
+
+        bridge.attachNativeView(h, '9', clipEl, containerEl);
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '9', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
+        ]));
+
+        // Tab on the 256th input (index 255) stays inside the form.
+        events.length = 0;
+        let prevented = false;
+        h.nativeViews.dispatchEvent({ type: 'keydown', target: inputs[255], key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+        assert.equal(prevented, false);
+        assert.equal(events.filter(e => e.kind === 'native_view_focus').length, 0);
+
+        // Backward Enter focuses the true last input (index 299), and forward Tab exits there.
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'enter', id: '9', backward: true, seq: 21 }));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, inputs[299]);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'entered', id: '9', seq: 21 }],
+        );
+
+        events.length = 0;
+        prevented = false;
+        h.nativeViews.dispatchEvent({ type: 'keydown', target: inputs[299], key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'tabbed_out', id: '9', backward: false }],
+        );
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('nativeViews follows page height in document mode, chains unhandled wheel to canvas, and cleans up on destroy', () => {
+    const { h, doc, canvas } = setup({ page: true });
+    try {
+        bridge.syncPage(h, 1800, false);
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '3');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        const scroller = doc.createElement('div');
+        scroller.style.overflowY = 'auto';
+        scroller.scrollHeight = 500;
+        scroller.clientHeight = 100;
+        scroller.scrollTop = 0;
+        containerEl.insertBefore(scroller, null);
+        clipEl.insertBefore(containerEl, null);
+
+        bridge.attachNativeView(h, '3', clipEl, containerEl);
+        assert.ok(h.nativeViews.style.cssText.includes('position:absolute'));
+        assert.ok(h.nativeViews.style.cssText.includes('height:1800px'));
+
+        bridge.syncPage(h, 2400, false);
+        assert.equal(h.nativeViews.style.height, '2400px');
+
+        // Wheel downward while inner scroller has room stays with hosted DOM (not forwarded).
+        let forwardedWheels = 0;
+        canvas.addEventListener('wheel', () => { forwardedWheels += 1; });
+        h.nativeViews.dispatchEvent({ type: 'wheel', target: scroller, deltaX: 0, deltaY: 40, preventDefault() {} });
+        assert.equal(forwardedWheels, 0, 'scrollable hosted child must keep wheel while not at boundary');
+
+        // Wheel upward at scrollTop === 0 chains to Rune canvas.
+        h.nativeViews.dispatchEvent({ type: 'wheel', target: scroller, deltaX: 0, deltaY: -40, preventDefault() {} });
+        assert.equal(forwardedWheels, 1, 'boundary wheel must chain to Rune canvas');
+
+        const layer = h.nativeViews;
+        bridge.destroy(h);
+        assert.equal(h.nativeViews, null);
+        assert.equal(layer.parentElement, null);
+        assert.equal(clipEl.parentElement, null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('beforeinput historyUndo and historyRedo prevent default and forward platform Undo/Redo key chords', () => {
+    // iOS / iPadOS / macOS: metaKey: true, ctrlKey: false.
+    for (const platform of ['iPhone', 'MacIntel']) {
+        const { events, h } = setup({ platform });
+            try {
+                bridge.sync(h, 'composer', 'hello world', 0, 11, 11, false);
+                bridge.activate(h);
+                events.length = 0;
+
+                assert.equal(dispatchBeforeInput(h.textarea, { inputType: 'historyUndo' }), true);
+                assert.equal(dispatchBeforeInput(h.textarea, { inputType: 'historyRedo' }), true);
+                assert.deepEqual(events, [
+                    { kind: 'key', key: 'z', code: 'KeyZ', shift: false, ctrl: false, alt: false, meta: true, repeat: false },
+                    { kind: 'key', key: 'z', code: 'KeyZ', shift: true, ctrl: false, alt: false, meta: true, repeat: false },
+                ]);
+
+                // Single-line semantic <input> and secure <password> also intercept historyUndo/Redo.
+                events.length = 0;
+                bridge.sync(h, 'email', 'a@b.co', 0, 6, 6, false, true, 'email', 'email');
+                assert.equal(dispatchBeforeInput(h.input, { inputType: 'historyUndo' }), true);
+                // Inactive textarea is ignored while h.input is the active field.
+                assert.equal(dispatchBeforeInput(h.textarea, { inputType: 'historyUndo' }), false);
+                assert.deepEqual(events, [
+                    { kind: 'key', key: 'z', code: 'KeyZ', shift: false, ctrl: false, alt: false, meta: true, repeat: false },
+                ]);
+
+                events.length = 0;
+                bridge.sync(h, 'pw', '', 0, 0, 0, true, true, 'text', 'current-password');
+                assert.equal(dispatchBeforeInput(h.password, { inputType: 'historyUndo' }), true);
+                assert.equal(events.length, 1);
+                assert.equal(events[0].meta, true);
+
+                // While actively composing, preventDefault still fires but no Undo key is forwarded.
+                events.length = 0;
+                bridge.sync(h, 'composer', 'hello', 0, 5, 5, false);
+                assert.equal(dispatchBeforeInput(h.textarea, { inputType: 'historyUndo', isComposing: true }), true);
+                h.textarea.dispatchEvent({ type: 'compositionstart' });
+                assert.equal(dispatchBeforeInput(h.textarea, { inputType: 'historyRedo' }), true);
+                assert.equal(events.length, 0);
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+
+    // Non-Mac / Android / Linux: ctrlKey: true, metaKey: false.
+    const { events, h } = setup({ platform: 'Linux armv8l' });
+    try {
+        bridge.sync(h, 'composer', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+        events.length = 0;
+
+        assert.equal(dispatchBeforeInput(h.textarea, { inputType: 'historyUndo' }), true);
+        assert.equal(dispatchBeforeInput(h.textarea, { inputType: 'historyRedo' }), true);
+        assert.deepEqual(events, [
+            { kind: 'key', key: 'z', code: 'KeyZ', shift: false, ctrl: true, alt: false, meta: false, repeat: false },
+            { kind: 'key', key: 'z', code: 'KeyZ', shift: true, ctrl: true, alt: false, meta: false, repeat: false },
+        ]);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('rapid QuickType/dictation input bursts advance mirrored state optimistically, deduplicate compositionupdate microtasks, and reconcile on sync', async () => {
+    const { canvas, events, h } = setup();
+    try {
+        // 1. Back-to-back iOS QuickType autocorrect + space + dictation burst before sync().
+        bridge.sync(h, 'field', 'teh', 0, 3, 3, false);
+        bridge.activate(h);
+        events.length = 0;
+
+        h.textarea.value = 'the';
+        h.textarea.setSelectionRange(3, 3, 'forward');
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertReplacementText', isComposing: false });
+
+        h.textarea.value = 'the ';
+        h.textarea.setSelectionRange(4, 4, 'forward');
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertText', isComposing: false });
+
+        h.textarea.value = 'the quick brown';
+        h.textarea.setSelectionRange(15, 15, 'forward');
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertText', isComposing: false });
+
+        assert.deepEqual(events, [
+            { kind: 'edit', key: 'field', base: 0, expected: 'teh', start: 1, end: 3, text: 'he', anchor: 3, focus: 3 },
+            { kind: 'edit', key: 'field', base: 0, expected: 'the', start: 3, end: 3, text: ' ', anchor: 4, focus: 4 },
+            { kind: 'edit', key: 'field', base: 0, expected: 'the ', start: 4, end: 4, text: 'quick brown', anchor: 15, focus: 15 },
+        ]);
+        assert.equal(h.value, 'the quick brown');
+        assert.equal(h.domValue, 'the quick brown');
+        assert.deepEqual(h.selection, [15, 15, 'forward']);
+
+        // Re-activating after focus collapse restores the optimistic caret, not the stale pre-burst caret.
+        canvas.focus();
+        h.textarea.selectionStart = 0;
+        h.textarea.selectionEnd = 0;
+        bridge.activate(h);
+        assert.equal(h.textarea.selectionStart, 15);
+        assert.equal(h.textarea.selectionEnd, 15);
+
+        // 2. Back-to-back edits across CRLF preserve untouched \r\n offsets without sync() in between.
+        events.length = 0;
+        bridge.sync(h, 'field', 'a\r\nb', 0, 4, 4, false);
+        h.textarea.value = 'Xa\nb';
+        h.textarea.setSelectionRange(1, 1, 'forward');
+        h.textarea.dispatchEvent({ type: 'input', isComposing: false });
+        h.textarea.value = 'Xa\nbY';
+        h.textarea.setSelectionRange(5, 5, 'forward');
+        h.textarea.dispatchEvent({ type: 'input', isComposing: false });
+        assert.deepEqual(events, [
+            { kind: 'edit', key: 'field', base: 0, expected: 'a\r\nb', start: 0, end: 0, text: 'X', anchor: 1, focus: 1 },
+            { kind: 'edit', key: 'field', base: 0, expected: 'Xa\r\nb', start: 5, end: 5, text: 'Y', anchor: 6, focus: 6 },
+        ]);
+        assert.equal(h.value, 'Xa\r\nbY');
+        assert.equal(h.domValue, 'Xa\nbY');
+
+        // 3. Deferred sync() cleanly reconciles if Rust clamped or transformed the optimistic burst.
+        events.length = 0;
+        bridge.sync(h, 'field', 'clamp', 0, 5, 5, false);
+        assert.equal(h.value, 'clamp');
+        assert.equal(h.domValue, 'clamp');
+        assert.equal(h.textarea.value, 'clamp');
+        h.textarea.value = 'clamp!';
+        h.textarea.setSelectionRange(6, 6, 'forward');
+        h.textarea.dispatchEvent({ type: 'input', isComposing: false });
+        assert.equal(events[0].expected, 'clamp');
+
+        // 4. Synchronous sync() inside callback (e.g. max_len clamp / formatter) must NOT be
+        // overwritten by changed()'s optimistic update.
+        const ctxSync = setup();
+        let hSync;
+        try {
+            const syncEvents = [];
+            hSync = bridge.mount(ctxSync.canvas, msg => {
+                const ev = JSON.parse(msg);
+                syncEvents.push(ev);
+                if (ev.kind === 'edit') {
+                    // Simulate Rust clamping 'abcdef' -> 'abc' synchronously during web_edit_context.
+                    bridge.sync(hSync, 'capped', 'abc', 0, 3, 3, false);
+                }
+            }, false, false, false);
+            bridge.sync(hSync, 'capped', 'ab', 0, 2, 2, false);
+            bridge.activate(hSync);
+            hSync.textarea.value = 'abcdef';
+            hSync.textarea.setSelectionRange(6, 6, 'forward');
+            hSync.textarea.dispatchEvent({ type: 'input', isComposing: false });
+            assert.equal(syncEvents.length, 1);
+            assert.equal(syncEvents[0].expected, 'ab');
+            assert.equal(hSync.value, 'abc', 'authoritative synchronous sync must win over optimistic value');
+            assert.equal(hSync.domValue, 'abc');
+            assert.equal(hSync.textarea.value, 'abc');
+            assert.deepEqual(hSync.selection, [3, 3, 'forward']);
+        } finally {
+            if (hSync) bridge.destroy(hSync);
+            bridge.destroy(ctxSync.h);
+        }
+
+        // 5. compositionupdate + synchronous input must not double-emit preedit, Safari trailing
+        // insertFromComposition after compositionend must not duplicate edit, and a subsequent
+        // input before sync() diffs cleanly against the committed composition.
+        events.length = 0;
+        bridge.sync(h, 'field', 'hi', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'hiに';
+        h.textarea.setSelectionRange(3, 3, 'forward');
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'に' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', isComposing: true });
+        await Promise.resolve();
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hi', start: 2, end: 2, text: 'に', anchor: 3, focus: 3 },
+        ], 'queued compositionupdate microtask must be cancelled by synchronous input');
+        assert.equal(h.value, 'hi', 'preedit must not advance committed snapshot');
+        assert.equal(h.domValue, 'hi');
+
+        events.length = 0;
+        h.textarea.value = 'hi日本';
+        h.textarea.setSelectionRange(4, 4, 'forward');
+        h.textarea.dispatchEvent({ type: 'compositionend', data: '日本' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertFromComposition', isComposing: false });
+        h.textarea.value = 'hi日本!';
+        h.textarea.setSelectionRange(5, 5, 'forward');
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertText', isComposing: false });
+        assert.deepEqual(events, [
+            { kind: 'edit', key: 'field', base: 0, expected: 'hi', start: 2, end: 2, text: '日本', anchor: 4, focus: 4 },
+            { kind: 'sync' },
+            { kind: 'edit', key: 'field', base: 0, expected: 'hi日本', start: 4, end: 4, text: '!', anchor: 5, focus: 5 },
+        ]);
+
+        // 6. Stale compositionupdate microtask from an ended composition cannot fire into a new one.
+        events.length = 0;
+        bridge.sync(h, 'field', 'a', 0, 1, 1, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'aか';
+        h.textarea.setSelectionRange(2, 2, 'forward');
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'か' });
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'か' });
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        await Promise.resolve();
+        assert.equal(events.length, 0, 'stale compositionupdate microtask from prior session must be ignored');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('iOS Safari data.items-only photo paste offers original files, downscales >4 MP transcodes, retries 0.5x, and zeroes canvas in finally', async () => {
+    const origCreateBitmap = globalThis.createImageBitmap;
+    const origOffscreen = globalThis.OffscreenCanvas;
+    const { events, h } = setup();
+    try {
+        // 1. data.files empty + data.items contains file (iOS Safari photo paste):
+        // original JPEG bytes must be offered in `files` without PNG transcoding.
+        bridge.sync(h, 'composer', '', 0, 0, 0, false);
+        const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+        const jpegFile = new Blob([jpegBytes], { type: 'image/jpeg' });
+        Object.defineProperty(jpegFile, 'name', { value: 'IMG_0001.JPG' });
+
+        let claimedId = null;
+        const ctxOffer = setup();
+        let hOffer;
+        try {
+            let offeredEvent = null;
+            hOffer = bridge.mount(ctxOffer.canvas, msg => {
+                const ev = JSON.parse(msg);
+                if (ev.kind === 'paste') {
+                    offeredEvent = ev;
+                    if (ev.files?.length) {
+                        claimedId = ev.files[0].id;
+                        assert.equal(bridge.claimWebFile(claimedId), true);
+                    }
+                }
+            }, false, false, false);
+            bridge.sync(hOffer, 'composer', '', 0, 0, 0, false);
+            hOffer.textarea.dispatchEvent({
+                type: 'paste',
+                preventDefault() {},
+                clipboardData: {
+                    files: [],
+                    items: [
+                        { kind: 'string', type: 'text/plain' },
+                        { kind: 'file', type: 'image/jpeg', getAsFile: () => jpegFile },
+                    ],
+                    getData: () => '',
+                },
+            });
+            assert.ok(offeredEvent);
+            assert.equal(offeredEvent.image, true);
+            assert.equal(offeredEvent.files.length, 1);
+            assert.equal(offeredEvent.files[0].name, 'IMG_0001.JPG');
+            assert.equal(offeredEvent.files[0].type, 'image/jpeg');
+            assert.equal(offeredEvent.files[0].size, jpegBytes.length);
+            const rawRead = await bridge.readWebFile(claimedId, 1024);
+            assert.deepEqual(rawRead, jpegBytes);
+            bridge.releaseWebFile(claimedId);
+            claimedId = null;
+
+            // Secure password field must still withhold files and images even from data.items.
+            offeredEvent = null;
+            bridge.sync(hOffer, 'pw', '', 0, 0, 0, true, true, 'text', 'current-password');
+            hOffer.password.dispatchEvent({
+                type: 'paste',
+                preventDefault() {},
+                clipboardData: {
+                    files: [],
+                    items: [{ kind: 'file', type: 'image/jpeg', getAsFile: () => jpegFile }],
+                    getData: () => 'secret-paste',
+                },
+            });
+            assert.deepEqual(offeredEvent, { kind: 'paste', text: 'secret-paste', html: '', image: false, files: [] });
+        } finally {
+            if (claimedId !== null) bridge.releaseWebFile(claimedId);
+            if (hOffer) bridge.destroy(hOffer);
+            bridge.destroy(ctxOffer.h);
+        }
+
+        // 2. 12 MP (4032x3024) transcode: downscales proportionally to <= 4_000_000 px, retries
+        // once at 0.5x when PNG exceeds max, and always zeroes canvas.width = canvas.height = 0.
+        const createdCanvases = [];
+        const drawCalls = [];
+        let closedCount = 0;
+        let blobMode = 'fit';
+        const smallPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+        const bigPng = new Uint8Array(2048);
+
+        Object.defineProperty(globalThis, 'createImageBitmap', {
+            value: async () => ({ width: 4032, height: 3024, close() { closedCount++; } }),
+            configurable: true,
+        });
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class TrackingOffscreenCanvas {
+                constructor(w, bh) {
+                    this.width = w;
+                    this.height = bh;
+                    this.initial = [w, bh];
+                    this.encodeSizes = [];
+                    createdCanvases.push(this);
+                }
+                getContext() {
+                    return {
+                        drawImage: (_bmp, x, y, dw, dh) => drawCalls.push([x, y, dw, dh]),
+                    };
+                }
+                async convertToBlob() {
+                    this.encodeSizes.push([this.width, this.height]);
+                    if (blobMode === 'throw') throw new Error('encode failed');
+                    if (blobMode === 'retry' && this.encodeSizes.length === 1) {
+                        return new Blob([bigPng], { type: 'image/png' });
+                    }
+                    return new Blob([smallPng], { type: 'image/png' });
+                }
+            },
+            configurable: true,
+        });
+
+        const runPaste = async (max) => {
+            let promise;
+            const ctx = setup();
+            let hc;
+            try {
+                hc = bridge.mount(ctx.canvas, msg => {
+                    const ev = JSON.parse(msg);
+                    if (ev.kind === 'paste' && ev.image) promise = bridge.pastedImage(hc, max);
+                }, false, false, false);
+                bridge.sync(hc, 'editor', '', 0, 0, 0, false);
+                hc.textarea.dispatchEvent({
+                    type: 'paste',
+                    preventDefault() {},
+                    clipboardData: {
+                        files: [],
+                        items: [{ kind: 'file', type: 'image/jpeg', getAsFile: () => jpegFile }],
+                        getData: () => '',
+                    },
+                });
+                return await promise;
+            } finally {
+                if (hc) bridge.destroy(hc);
+                bridge.destroy(ctx.h);
+            }
+        };
+
+        // Pass 1: 12 MP downscaled to <= 4_000_000 px with aspect ratio preserved.
+        blobMode = 'fit';
+        const outFit = await runPaste(1024);
+        assert.deepEqual(outFit, smallPng);
+        const c1 = createdCanvases.at(-1);
+        assert.equal(c1.initial[0], 2309);
+        assert.equal(c1.initial[1], 1732);
+        assert.ok(c1.initial[0] * c1.initial[1] <= 4_000_000);
+        assert.ok(Math.abs(c1.initial[0] / c1.initial[1] - 4032 / 3024) < 0.01);
+        assert.deepEqual(drawCalls.at(-1), [0, 0, 2309, 1732]);
+        assert.equal(c1.width, 0, 'canvas.width must be zeroed in finally');
+        assert.equal(c1.height, 0, 'canvas.height must be zeroed in finally');
+        assert.equal(closedCount, 1);
+
+        // Pass 2: First PNG exceeds max -> retries once at 0.5x scale (1154x866) and succeeds.
+        blobMode = 'retry';
+        const outRetry = await runPaste(1024);
+        assert.deepEqual(outRetry, smallPng);
+        const c2 = createdCanvases.at(-1);
+        assert.deepEqual(c2.encodeSizes, [[2309, 1732], [1154, 866]]);
+        assert.deepEqual(drawCalls.at(-1), [0, 0, 1154, 866]);
+        assert.equal(c2.width, 0);
+        assert.equal(c2.height, 0);
+        assert.equal(closedCount, 2);
+
+        // Pass 3: Error inside convertToBlob still zeroes canvas and closes bitmap in finally.
+        blobMode = 'throw';
+        const outErr = await runPaste(1024);
+        assert.equal(outErr, undefined);
+        const c3 = createdCanvases.at(-1);
+        assert.equal(c3.width, 0);
+        assert.equal(c3.height, 0);
+        assert.equal(closedCount, 3);
+    } finally {
+        bridge.destroy(h);
+        Object.defineProperty(globalThis, 'createImageBitmap', { value: origCreateBitmap, configurable: true });
+        Object.defineProperty(globalThis, 'OffscreenCanvas', { value: origOffscreen, configurable: true });
+    }
+});
+
+test('sync wires enterkeyhint for all 7 variants, InputMode::Search default, secure fields, and clears on blur', () => {
+    const { h } = setup();
+    try {
+        // Multi-line <textarea> receives all 7 explicit enterkeyhint tokens.
+        for (const hint of ['enter', 'done', 'go', 'next', 'previous', 'search', 'send']) {
+            bridge.sync(h, 'composer', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, hint);
+            assert.equal(h.field, h.textarea);
+            assert.equal(h.textarea.getAttribute('enterkeyhint'), hint);
+        }
+
+        // Single-line semantic <input> receives explicit enterkeyhint and clears stale attr on textarea.
+        bridge.sync(h, 'email', '', 0, 0, 0, false, true, 'email', 'email', '', false, '', '', '', false, 'next');
+        assert.equal(h.field, h.input);
+        assert.equal(h.input.getAttribute('enterkeyhint'), 'next');
+        assert.equal(h.textarea.getAttribute('enterkeyhint'), null);
+
+        // InputMode::Search defaults to enterkeyhint="search" when hint is empty.
+        bridge.sync(h, 'search', '', 0, 0, 0, false, true, 'search', '', '', false, '', '', '', false, '');
+        assert.equal(h.input.getAttribute('enterkeyhint'), 'search');
+
+        // Explicit enterkeyhint overrides InputMode::Search default.
+        bridge.sync(h, 'search', '', 0, 0, 0, false, true, 'search', '', '', false, '', '', '', false, 'go');
+        assert.equal(h.input.getAttribute('enterkeyhint'), 'go');
+
+        // Plain field with empty enterKeyHint removes enterkeyhint attribute.
+        bridge.sync(h, 'plain', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, '');
+        assert.equal(h.textarea.getAttribute('enterkeyhint'), null);
+
+        // Secure password field supports explicit enterkeyhint and omits it by default.
+        bridge.sync(h, 'pw', '', 0, 0, 0, true, true, 'text', 'current-password', '', false, '', '', '', false, 'done');
+        assert.equal(h.password.getAttribute('enterkeyhint'), 'done');
+        bridge.sync(h, 'pw', '', 0, 0, 0, true, true, 'text', 'current-password', '', false, '', '', '', false, '');
+        assert.equal(h.password.getAttribute('enterkeyhint'), null);
+
+        // Clearing focus removes enterkeyhint from all parked hidden fields.
+        bridge.sync(h, 'composer', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, 'send');
+        assert.equal(h.textarea.getAttribute('enterkeyhint'), 'send');
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        assert.equal(h.textarea.getAttribute('enterkeyhint'), null);
+        assert.equal(h.input.getAttribute('enterkeyhint'), null);
+        assert.equal(h.password.getAttribute('enterkeyhint'), null);
+
+        // 'enterkeyhint' is reserved and cannot be used as a custom testId attribute.
+        const ctxRes = setup();
+        const hRes = bridge.mount(ctxRes.canvas, () => {}, false, false, false, 'enterkeyhint');
+        try {
+            assert.equal(hRes.testIdAttr, 'data-testid');
+        } finally {
+            bridge.destroy(hRes);
+            bridge.destroy(ctxRes.h);
+        }
+    } finally {
+        bridge.destroy(h);
+    }
+});
+test('isMac matches KeyPlatform::from_browser_platform with userAgentData.platform precedence', () => {
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'macOS' }, platform: 'Linux x86_64' }), true);
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'iOS' }, platform: 'Linux armv8l' }), true);
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'Linux' }, platform: 'MacIntel' }), false);
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'Windows' }, platform: 'MacIntel' }), false);
+    // Empty, whitespace, or case-insensitive "unknown" userAgentData.platform falls back to navigator.platform.
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'Unknown' }, platform: 'MacIntel' }), true);
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'UNKNOWN' }, platform: 'iPhone' }), true);
+    assert.equal(bridge.isMac({ userAgentData: { platform: '  ' }, platform: 'iPad' }), true);
+    assert.equal(bridge.isMac({ userAgentData: { platform: '' }, platform: 'iPod' }), true);
+    assert.equal(bridge.isMac({ userAgentData: { platform: 'unknown' }, platform: 'Win32' }), false);
+    assert.equal(bridge.isMac({ platform: 'MacIntel' }), true);
+    assert.equal(bridge.isMac({ platform: 'Linux x86_64' }), false);
+    assert.equal(bridge.isMac(undefined), false);
+
+    // beforeinput historyUndo honors userAgentData.platform over stale navigator.platform.
+    const origNav = globalThis.navigator;
+    const { events, h } = setup({ platform: 'Linux x86_64' });
+    try {
+        Object.defineProperty(globalThis, 'navigator', {
+            value: { platform: 'Linux x86_64', userAgentData: { platform: 'macOS' } },
+            configurable: true,
+        });
+        bridge.sync(h, 'composer', 'abc', 0, 3, 3, false);
+        bridge.activate(h);
+        events.length = 0;
+        assert.equal(dispatchBeforeInput(h.textarea, { inputType: 'historyUndo' }), true);
+        assert.deepEqual(events, [
+            { kind: 'key', key: 'z', code: 'KeyZ', shift: false, ctrl: false, alt: false, meta: true, repeat: false },
+        ]);
+    } finally {
+        Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+        bridge.destroy(h);
+    }
+});
+
+test('compositionend suppresses Safari trailing insertFromComposition even when send({ kind: "sync" }) runs bridge.sync synchronously', async () => {
+    const ctx = setup();
+    let hSync;
+    const seen = [];
+    try {
+        hSync = bridge.mount(ctx.canvas, msg => {
+            const ev = JSON.parse(msg);
+            seen.push(ev);
+            if (ev.kind === 'edit' || ev.kind === 'sync') {
+                // Real wasm32 callback synchronously reconciles via bridge.sync() on edit and sync.
+                bridge.sync(hSync, 'field', 'hi日本', 0, 4, 4, false);
+            }
+        }, false, false, false);
+        bridge.sync(hSync, 'field', 'hi', 0, 2, 2, false);
+        bridge.activate(hSync);
+        seen.length = 0;
+
+        hSync.textarea.dispatchEvent({ type: 'compositionstart' });
+        hSync.textarea.value = 'hi日本';
+        hSync.textarea.setSelectionRange(4, 4, 'forward');
+        hSync.textarea.dispatchEvent({ type: 'compositionend', data: '日本' });
+        // Safari fires trailing insertFromComposition in the same turn after compositionend.
+        hSync.textarea.dispatchEvent({ type: 'input', inputType: 'insertFromComposition', isComposing: false });
+        assert.deepEqual(seen, [
+            { kind: 'edit', key: 'field', base: 0, expected: 'hi', start: 2, end: 2, text: '日本', anchor: 4, focus: 4 },
+            { kind: 'sync' },
+        ], 'synchronous bridge.sync inside send({ kind: "sync" }) must not wipe compositionJustEnded');
+
+        // Microtask clears compositionJustEnded cleanly without interfering with subsequent input.
+        await Promise.resolve();
+        assert.equal(hSync.compositionJustEnded, false);
+        seen.length = 0;
+        hSync.textarea.value = 'hi日本!';
+        hSync.textarea.setSelectionRange(5, 5, 'forward');
+        hSync.textarea.dispatchEvent({ type: 'input', inputType: 'insertText', isComposing: false });
+        assert.deepEqual(seen, [
+            { kind: 'edit', key: 'field', base: 0, expected: 'hi日本', start: 4, end: 4, text: '!', anchor: 5, focus: 5 },
+        ]);
+    } finally {
+        if (hSync) bridge.destroy(hSync);
+        bridge.destroy(ctx.h);
+    }
+});
+
+test('enterkeyhint stays consistent across automation textboxes, parkHiddenFields, and wantAppIme transitions', () => {
+    const ctx = setup();
+    const hAuto = bridge.mount(ctx.canvas, () => {}, false, false, false, 'data-testid', true);
+    try {
+        // Seed a hidden field with enterkeyhint before activating an automation mirror textbox.
+        bridge.sync(hAuto, 'plain', 'abc', 0, 3, 3, false, false, 'text', '', '', false, '', '', '', false, 'send');
+        assert.equal(hAuto.textarea.getAttribute('enterkeyhint'), 'send');
+
+        bridge.syncA11y(hAuto, JSON.stringify([
+            { k: 'textbox', g: 'textarea', p: '#0/chat', r: [0, 0, 240, 60], o: 'textbox', t: 'Message', v: 'hi', ml: true, ti: 'chat-in' },
+            { k: 'textbox', g: 'input', p: '#0/search', r: [0, 70, 240, 32], o: 'searchbox', t: 'Search', v: '', ti: 'search-in' },
+        ]));
+        const chatEl = hAuto.a11yByPath.get('#0/chat');
+        const searchEl = hAuto.a11yByPath.get('#0/search');
+        assert.ok(chatEl?._autoTextbox && searchEl?._autoTextbox);
+
+        // Switching to automation textbox parks hidden fields (clearing their enterkeyhint)
+        // and applies enterkeyhint to the focused automation textbox.
+        bridge.sync(hAuto, '#0/chat', 'hi', 0, 2, 2, false, true, 'text', '', '', false, '', '', 'chat-in', false, 'send');
+        assert.equal(hAuto.textarea.getAttribute('enterkeyhint'), null, 'parkHiddenFields must clear enterkeyhint');
+        assert.equal(hAuto.input.getAttribute('enterkeyhint'), null);
+        assert.equal(hAuto.password.getAttribute('enterkeyhint'), null);
+        assert.equal(chatEl.getAttribute('enterkeyhint'), 'send');
+
+        // Clearing enterKeyHint removes attribute from automation textbox.
+        bridge.sync(hAuto, '#0/chat', 'hi', 0, 2, 2, false, true, 'text', '', '', false, '', '', 'chat-in', false, '');
+        assert.equal(chatEl.getAttribute('enterkeyhint'), null);
+
+        // InputMode::Search default also applies on automation textbox when hint is empty.
+        bridge.sync(hAuto, '#0/search', '', 0, 0, 0, false, true, 'search', '', '', false, '', '', 'search-in', false, '');
+        assert.equal(searchEl.getAttribute('enterkeyhint'), 'search');
+
+        // Transitioning from single-line semantic <input> / secure <password> with enterkeyhint to wantAppIme
+        // must clear enterkeyhint on [h.input, h.password] as well as h.textarea.
+        bridge.sync(hAuto, 'email', '', 0, 0, 0, false, true, 'email', 'email', '', false, '', '', '', false, 'next');
+        assert.equal(hAuto.input.getAttribute('enterkeyhint'), 'next');
+        bridge.sync(hAuto, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true, '');
+        assert.equal(hAuto.input.getAttribute('enterkeyhint'), null, 'wantAppIme must clear enterkeyhint on h.input');
+        assert.equal(hAuto.password.getAttribute('enterkeyhint'), null, 'wantAppIme must clear enterkeyhint on h.password');
+        assert.equal(hAuto.textarea.getAttribute('enterkeyhint'), null);
+
+        bridge.sync(hAuto, 'pw', '', 0, 0, 0, true, true, 'text', 'current-password', '', false, '', '', '', false, 'done');
+        assert.equal(hAuto.password.getAttribute('enterkeyhint'), 'done');
+        bridge.sync(hAuto, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true, '');
+        assert.equal(hAuto.password.getAttribute('enterkeyhint'), null, 'wantAppIme must clear enterkeyhint on h.password');
+    } finally {
+        bridge.destroy(hAuto);
+        bridge.destroy(ctx.h);
+    }
+});
+
+test('presented hands off [data-rune-static] in web_document and full-window modes, strips data-rune-scroll-y, and transfers focus', () => {
+    // 1. web_document mode: focus inside static snapshot moves to matching live mirror anchor.
+    {
+        const { doc, body, win, h } = setup({ page: true });
+        const rafQueue = [];
+        const savedRaf = globalThis.requestAnimationFrame;
+        const savedCustomEvent = globalThis.CustomEvent;
+        Object.defineProperty(globalThis, 'requestAnimationFrame', {
+            value: fn => { rafQueue.push(fn); return rafQueue.length; },
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'CustomEvent', {
+            value: class CustomEvent { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } },
+            configurable: true,
+            writable: true,
+        });
+        try {
+            const scrollCalls = [];
+            win.scrollY = 0;
+            h.lastScrollAt = -1000;
+            doc.append(body);
+            const staticStyle = doc.createElement('style');
+            staticStyle.setAttribute('data-rune-static', '');
+            const staticRoot = doc.createElement('main');
+            staticRoot.setAttribute('data-rune-static', '');
+            staticRoot.setAttribute('data-rune-scroll-y', '240');
+            win.scrollTo = opts => {
+                scrollCalls.push({ opts, staticStillPresent: staticRoot.hasAttribute('data-rune-static') });
+                if (typeof opts === 'object' && opts && typeof opts.top === 'number') win.scrollY = opts.top;
+            };
+            const staticLink = doc.createElement('a');
+            staticLink.id = 'docs-link';
+            staticRoot.append(staticLink);
+            body.append(staticStyle, staticRoot);
+            staticLink.focus();
+            assert.equal(doc.activeElement, staticLink);
+
+            bridge.syncA11y(h, JSON.stringify([
+                { k: 'link', p: '#0/docs-link', r: [0, 20, 120, 24], t: 'Docs', h: '/docs', i: 'docs-link' },
+            ]));
+            const liveLink = h.a11y.querySelector('#docs-link');
+            assert.ok(liveLink, 'live mirror must contain matching anchor');
+
+            bridge.presented(h);
+            while (rafQueue.length) rafQueue.shift()();
+
+            assert.equal(scrollCalls.length, 1, 'saved data-rune-scroll-y must be restored once');
+            assert.deepEqual(scrollCalls[0].opts, { top: 240, behavior: 'instant' });
+            assert.equal(scrollCalls[0].staticStillPresent, true, 'scroll must restore before removing [data-rune-static]');
+            assert.equal(win.scrollY, 240);
+            assert.equal(staticStyle.parentElement, null);
+            assert.equal(staticRoot.hasAttribute('data-rune-static'), false);
+            assert.equal(staticRoot.hasAttribute('data-rune-scroll-y'), false);
+            assert.equal(staticRoot.hasAttribute('data-rune-static-hidden'), true);
+            assert.equal(doc.activeElement, liveLink, 'focus must transfer from static snapshot to live mirror anchor');
+        } finally {
+            Object.defineProperty(globalThis, 'requestAnimationFrame', { value: savedRaf, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+            bridge.destroy(h);
+        }
+    }
+
+    // 2. Full-window app mode (!page): cached static snapshot still hands off on presented() and focuses canvas.
+    {
+        const { doc, body, canvas, h } = setup({ page: false });
+        const rafQueue = [];
+        const savedRaf = globalThis.requestAnimationFrame;
+        const savedCustomEvent = globalThis.CustomEvent;
+        Object.defineProperty(globalThis, 'requestAnimationFrame', {
+            value: fn => { rafQueue.push(fn); return rafQueue.length; },
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'CustomEvent', {
+            value: class CustomEvent { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } },
+            configurable: true,
+            writable: true,
+        });
+        try {
+            doc.append(body);
+            const staticStyle = doc.createElement('style');
+            staticStyle.setAttribute('data-rune-static', '');
+            const staticRoot = doc.createElement('div');
+            staticRoot.setAttribute('data-rune-static', '');
+            const staticBtn = doc.createElement('button');
+            staticRoot.append(staticBtn);
+            body.append(staticStyle, staticRoot);
+            staticBtn.focus();
+
+            bridge.presented(h);
+            while (rafQueue.length) rafQueue.shift()();
+
+            assert.equal(staticStyle.parentElement, null);
+            assert.equal(staticRoot.hasAttribute('data-rune-static'), false);
+            assert.equal(staticRoot.hasAttribute('data-rune-static-hidden'), true);
+            assert.equal(doc.activeElement, canvas, 'full-window app mode falls back focus to canvas');
+        } finally {
+            Object.defineProperty(globalThis, 'requestAnimationFrame', { value: savedRaf, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+            bridge.destroy(h);
+        }
     }
 });

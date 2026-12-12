@@ -3,15 +3,18 @@
 use super::*;
 use crate::window::DriverBridge;
 
-/// Whether a live native window in `life` should receive a `flash(on)` OS attention call.
+/// Whether a live native window in `life` should receive an OS user-attention call.
 ///
-/// Starting attention (`on == true`) requires `Life::Shown` (including minimized and occluded
-/// windows). Clearing (`on == false`) also runs on `Life::Hidden` while the native window is
-/// still alive so stale OS urgency hints (e.g. X11 `WM_HINTS.urgent`) can be cleared.
-pub(in crate::window) const fn flash_applies_in_life(life: Life, on: bool) -> bool {
+/// Starting attention (`Some(_)`) requires `Life::Shown` (including minimized and occluded
+/// windows). Clearing (`None`) also runs on `Life::Hidden` while the native window is still alive
+/// so stale OS urgency hints (e.g. X11 `WM_HINTS.urgent`) can be cleared.
+pub(in crate::window) const fn flash_applies_in_life(
+    life: Life,
+    attention: Option<crate::window::Attention>,
+) -> bool {
     match life {
         Life::Shown { .. } => true,
-        Life::Hidden { .. } => !on,
+        Life::Hidden { .. } => attention.is_none(),
         Life::Unopened | Life::Finished => false,
     }
 }
@@ -51,11 +54,13 @@ impl Host {
     }
 
     pub(in crate::window) fn show(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.invalidate_gpu_meta(); }
         if self.launcher() { self.reveal_launcher(event_loop); return; }
         self.reveal(event_loop, Reveal::Show, None);
     }
 
     pub(in crate::window) fn open(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) {
+        if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.invalidate_gpu_meta(); }
         if self.launcher() { self.reveal_launcher(event_loop); return; }
         // Always read and clear the process's initial startup token env on the first window so
         // child processes and later windows never inherit it, while letting an explicit token win.
@@ -257,17 +262,17 @@ impl Host {
         }
     }
 
-    /// Requests (`true`) or clears (`false`) non-focus-stealing user attention without raising,
+    /// Requests (`Some(_)`) or clears (`None`) non-focus-stealing user attention without raising,
     /// unminimizing, requesting focus, or scheduling a redraw.
-    pub(in crate::window) fn flash(&mut self, on: bool) {
-        if !flash_applies_in_life(self.life, on) { return; }
+    pub(in crate::window) fn flash(&mut self, attention: Option<crate::window::Attention>) {
+        if !flash_applies_in_life(self.life, attention) { return; }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland && self.flash_wait.is_some() {
-            self.wayland_flash(on);
+            self.wayland_flash(attention);
             return;
         }
         let Some(w) = self.win.as_ref() else { return };
-        w.flash(on);
+        w.flash(attention);
     }
 
     /// Wayland: activates this window with an explicit token, or requests an `xdg_activation_v1`
@@ -462,11 +467,11 @@ impl Host {
     }
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    fn wayland_flash(&mut self, on: bool) {
-        if !on {
+    fn wayland_flash(&mut self, attention: Option<crate::window::Attention>) {
+        if attention.is_none() {
             self.cancel_wayland_flash();
             if let Some(w) = self.win.as_ref() {
-                w.flash(false);
+                w.flash(None);
             }
             return;
         }

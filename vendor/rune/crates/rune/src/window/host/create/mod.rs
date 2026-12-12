@@ -133,11 +133,16 @@ impl Host {
             .and_then(|t| crate::platform::win32::CustomFrame::install(&window, t.height(), t.has_controls()));
         // Standard OS-decorated windows get a Win32 menu bar; custom-titlebar (`App::titlebar`)
         // and borderless windows keep it unattached so Rune's custom chrome is not clobbered.
+        #[cfg(target_os = "macos")]
+        self.app.rt_mut().set_has_native_menubar(self.menus.has_native_menubar());
         #[cfg(target_os = "windows")]
-        if frame.is_none() && self.titlebar.is_none() && !self.options.borderless {
-            self.menus.attach_window(&window);
-        } else {
-            self.menus.detach_window();
+        {
+            if frame.is_none() && self.titlebar.is_none() && !self.options.borderless {
+                self.menus.attach_window(&window);
+            } else {
+                self.menus.detach_window();
+            }
+            self.app.rt_mut().set_has_native_menubar(self.menus.has_native_menubar());
         }
         // While still hidden and after CustomFrame/menu bar adjusted the non-client height, so both GPU
         // and CPU-first windows appear centred on their first frame with no jump.
@@ -504,6 +509,7 @@ impl Host {
             present_log: hook_log,
             shadow,
             aspect_ratio: crate::platform::macos::AspectRatio::new(&window, self.aspect_ratio),
+            attention: Default::default(),
             background_color: Default::default(),
             panel,
             materials,
@@ -625,6 +631,12 @@ impl Host {
         });
         if launcher { self.win.as_mut().unwrap().first_frame.prepare(crate::time::now()); }
         self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+        if let Some((gpu, _)) = &self.gpu {
+            self.app
+                .rt_mut()
+                .images
+                .set_gpu_device_key(Some(gpu.device_key().as_u64()));
+        }
         self.app.rt_mut().set_render_tier(gpu_tier);
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();

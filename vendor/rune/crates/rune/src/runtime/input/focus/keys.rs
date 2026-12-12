@@ -39,8 +39,7 @@ impl RuntimeCore {
     /// Runs for focused text fields too (including one scrolled out of a virtual list), stops at
     /// an active modal or inert boundary, and never runs on key-up.
     pub(in crate::runtime) fn element_key_preview(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let focused = self.focused_index();
-        let i = match focused {
+        let i = match self.focused_index() {
             Some(i) if self.can_focus(i) || (self.is_active_modal(i) && self.reachable(i)) => i,
             None if self.focused_input().is_some() => {
                 let Some(path) = self.kbd.focus.path() else { return false };
@@ -54,21 +53,38 @@ impl RuntimeCore {
             }
             _ => return false,
         };
-        // Step through a portal root's logical owner so `on_key_preview` aligns with `key_layer`
-        // and `focus_within`, stopping at modal (`allowed`), exiting, or `layer_scope` boundaries.
+        self.dispatch_element_keys(app, i, ev, tx, layer_scope, true)
+    }
+
+    /// `El::on_key` handlers on the focused element and its ancestors, innermost first. A
+    /// focused text field's keys stay its own.
+    pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
+        let Some(i) = self.focused_index() else { return false };
+        if !self.can_focus(i) || self.focused_input().is_some() { return false; }
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[i].flow() == crate::el::Flow::Rtl);
+        let took = self.dispatch_element_keys(app, i, ev, tx, layer_scope, false);
+        tx.key_rtl = rtl;
+        took
+    }
+
+    // Step through a portal root's logical owner so element key dispatch aligns with `key_layer`
+    // and `focus_within`, stopping at modal (`allowed`), exiting, or `layer_scope` boundaries.
+    fn dispatch_element_keys(&self, app: &mut dyn AppDriver, i: usize, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>, preview: bool) -> bool {
         let len = self.tree.nodes.len();
         let mut handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
             crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
                 .or_else(|| self.tree.nodes.get(j)?.parent())
                 .filter(|&p| p < len)
         })
-            .take(len)
-            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
-            .filter_map(|j| Some((j, self.tree.nodes[j].focus.key_preview.clone()?)))
-            .collect();
-        handlers.reverse();
-        let can_target = focused == Some(i)
-            && self.focused_input().is_none()
+        .take(len)
+        .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
+        .filter_map(|j| {
+            let f = if preview { &self.tree.nodes[j].focus.key_preview } else { &self.tree.nodes[j].focus.key };
+            Some((j, f.clone()?))
+        })
+        .collect();
+        if preview { handlers.reverse(); }
+        let can_target = (!preview || (self.focused_index() == Some(i) && self.focused_input().is_none()))
             && self.edit.focused_link_id(&self.tree.nodes[i]).is_none();
         let prev_on_focused = tx.key_on_focused;
         let mut took = false;
@@ -81,38 +97,6 @@ impl RuntimeCore {
             }
         }
         tx.key_on_focused = prev_on_focused;
-        took
-    }
-
-    /// `El::on_key` handlers on the focused element and its ancestors, innermost first. A
-    /// focused text field's keys stay its own.
-    pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let Some(i) = self.focused_index() else { return false };
-        if !self.can_focus(i) || self.focused_input().is_some() { return false; }
-        let len = self.tree.nodes.len();
-        let handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
-            crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
-                .or_else(|| self.tree.nodes.get(j)?.parent())
-                .filter(|&p| p < len)
-        })
-            .take(len)
-            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
-            .filter_map(|j| Some((j, self.tree.nodes[j].focus.key.clone()?)))
-            .collect();
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[i].flow() == crate::el::Flow::Rtl);
-        let can_target = self.edit.focused_link_id(&self.tree.nodes[i]).is_none();
-        let prev_on_focused = tx.key_on_focused;
-        let mut took = false;
-        for (j, f) in handlers {
-            tx.key_on_focused = can_target && j == i;
-            if Tx::took(f(app.states(), ev, tx), tx) {
-                if self.is_node_local_only(j) { tx.local_only = true; }
-                took = true;
-                break;
-            }
-        }
-        tx.key_on_focused = prev_on_focused;
-        tx.key_rtl = rtl;
         took
     }
 
@@ -304,8 +288,7 @@ impl RuntimeCore {
             self.enter_caret_row_stops_host(app, caret_host, back, &tab_ctx, &mut tx);
         } else {
             self.kbd.native_view_focus.set_next_entry_dir(dir);
-            self.focus_and_reveal(app, target, &mut tx);
-            self.edit.enter_links(&self.tree.nodes[target], back);
+            self.focus_and_reveal_links(app, target, back, &mut tx);
         }
         self.finish_focus_tx(app, &mut tx);
         true
@@ -396,10 +379,20 @@ impl RuntimeCore {
     /// `Tx::restore_menu_return_focus`) or scrolls `target`'s viewport. Callback requests merge
     /// into `tx` so overrides take effect in the same frame, as Tab, F6 and arrow keys move focus.
     pub(in crate::runtime) fn focus_and_reveal(&mut self, app: &mut dyn AppDriver, target: usize, tx: &mut Tx) {
+        self.focus_and_reveal_inner(app, target, link_focus::LinkFocusEntry::None, tx);
+    }
+
+    /// Like [`Self::focus_and_reveal`], entering `target`'s inline links from the start
+    /// (`backward == false`) or end (`backward == true`) before focus callbacks run.
+    pub(in crate::runtime) fn focus_and_reveal_links(&mut self, app: &mut dyn AppDriver, target: usize, backward: bool, tx: &mut Tx) {
+        self.focus_and_reveal_inner(app, target, link_focus::LinkFocusEntry::Enter { backward }, tx);
+    }
+
+    fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, link_entry: link_focus::LinkFocusEntry, tx: &mut Tx) {
         let path = self.tree.nodes[target].path.clone();
         let key = self.tree.nodes[target].key.clone();
         let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-        let (_, _, cb_tx) = self.set_focus_collecting(app, Some(path.to_string()), true, true);
+        let (_, _, cb_tx) = self.set_focus_collecting_with_links(app, Some(path.to_string()), true, true, link_entry);
         if let Some(mut cb_tx) = cb_tx {
             let cb_asked_focus = cb_tx.blur
                 || cb_tx.cold().is_some_and(|c| {
@@ -412,8 +405,11 @@ impl RuntimeCore {
             let redirected = (cb_asked_focus || self.kbd.focus_request != prev_req)
                 && match &self.kbd.focus_request {
                     Some(focus_machine::FocusRequest::Blur) => true,
-                    Some(focus_machine::FocusRequest::Focus(to, ..)) => {
-                        to != &path && key.as_deref() != Some(to.as_str())
+                    Some(focus_machine::FocusRequest::Focus(scope, to, ..)) => {
+                        let out_of_scope = scope.as_deref().is_some_and(|s| {
+                            s.is_empty() || !self.tree.nodes.get(target).and_then(|n| n.parent()).is_some_and(|p| crate::runtime::element_path::in_scope(&self.tree.nodes[p].path, Some(s)))
+                        });
+                        out_of_scope || (to != &path && key.as_deref() != Some(to.as_str()))
                     }
                     None => false,
                 };
@@ -427,16 +423,48 @@ impl RuntimeCore {
         }
     }
 
+    /// Preferred initial focus target inside landmark `mark` when F6 enters it with no live
+    /// remembered control: the first Tab stop owned by `mark` marked with
+    /// [`crate::El::landmark_entry`] (or belonging to a [`crate::El::focus_group`] marked with it),
+    /// else the first focusable descendant owned by `mark` marked with it. Descendants inside a
+    /// nested landmark belong to that inner landmark and do not claim `mark`.
+    fn landmark_entry_in(&self, mark: usize, order: &[usize]) -> Option<usize> {
+        let nodes = &self.tree.nodes;
+        let in_mark = |j: usize| landmark_of(nodes, j) == Some(mark);
+        order
+            .iter()
+            .copied()
+            .find(|&j| {
+                in_mark(j)
+                    && (nodes[j].focus.landmark_entry
+                        || self
+                            .focus_group(j)
+                            .is_some_and(|g| nodes[g].focus.landmark_entry && in_mark(g)))
+            })
+            .or_else(|| {
+                (0..nodes.len())
+                    .find(|&j| nodes[j].focus.landmark_entry && self.can_focus(j) && in_mark(j))
+            })
+    }
+
     /// F6 (Shift+F6 back): focus moves to the next landmark (`banner`, `navigation`, `main`,
-    /// `complementary`, `form`, `search`, a labelled `region`) that has a Tab stop, onto the
-    /// control focused last inside it, else its first Tab stop, as browsers and Windows apps
-    /// cycle panes. Inside a modal it does nothing: the modal is the only pane.
+    /// `complementary`, `form`, `search`, a labelled `region`) that owns a focusable entry, onto
+    /// the control focused last inside it, else its [`crate::El::landmark_entry`] control, else
+    /// its first owned Tab stop, skipping wrapper landmarks with no owned controls. Inside a modal
+    /// it does nothing: the modal is the only pane.
     fn cycle_landmark(&mut self, app: &mut dyn AppDriver, back: bool, tx: &mut Tx) -> bool {
         if self.has_window_modal() || self.focused_modal_layer().is_some() { return false; }
         let order = self.tab_order();
         let marks: Vec<(usize, usize)> = (0..self.tree.nodes.len())
             .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, i) && !self.subtree_exiting(i))
-            .filter_map(|i| order.iter().copied().find(|&j| path_inside(&self.tree.nodes, j, i)).map(|first| (i, first)))
+            .filter_map(|i| {
+                let first = order
+                    .iter()
+                    .copied()
+                    .find(|&j| landmark_of(&self.tree.nodes, j) == Some(i))
+                    .or_else(|| self.landmark_entry_in(i, &order))?;
+                Some((i, first))
+            })
             .collect();
         if marks.is_empty() { return false; }
         let here = self.focused_index().and_then(|f| marks.iter().rposition(|&(m, _)| path_inside(&self.tree.nodes, f, m)));
@@ -447,9 +475,18 @@ impl RuntimeCore {
             None => 0,
         };
         let (mark, first) = marks[next];
-        let remembered = self.kbd.focus.scope_memory(&self.tree.nodes[mark].path)
-            .and_then(|p| order.iter().copied().find(|&j| self.tree.nodes[j].path == p));
-        let target = remembered.unwrap_or(first);
+        let remembered = self
+            .kbd
+            .focus
+            .scope_memory(&self.tree.nodes[mark].path)
+            .and_then(|p| {
+                self.live(p).filter(|&j| {
+                    self.can_focus(j) && landmark_of(&self.tree.nodes, j) == Some(mark)
+                })
+            });
+        let target = remembered
+            .or_else(|| self.landmark_entry_in(mark, &order))
+            .unwrap_or(first);
         self.focus_and_reveal(app, target, tx);
         true
     }
@@ -504,6 +541,11 @@ impl RuntimeCore {
         }
         if ev.key == Key::Tab {
             if self.focused_index().is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], ev.mods.shift)) {
+                if let Some((dirty, cb_shared, cb_tx)) = self.notify_link_focus_change(app, None) {
+                    if dirty { self.commit.dirty = true; }
+                    if cb_shared { app.notify_state_changed(); }
+                    merge(tx, cb_tx);
+                }
                 tx.local_only = true;
                 return true;
             }
@@ -555,8 +597,7 @@ impl RuntimeCore {
                 self.kbd
                     .native_view_focus
                     .set_next_entry_dir(crate::native_view::focus::FocusDir::from_back(ev.mods.shift));
-                self.focus_and_reveal(app, target, tx);
-                self.edit.enter_links(&self.tree.nodes[target], ev.mods.shift);
+                self.focus_and_reveal_links(app, target, ev.mods.shift, tx);
             }
             tx.local_only = true;
             return true;
@@ -609,7 +650,9 @@ impl RuntimeCore {
                 .filter(|&g| layer_scope.is_none_or(|l| self.node_inside_layer(g, l)))
         {
             let items: Vec<_> = (0..self.tree.nodes.len()).filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g)).collect();
-            if !items.is_empty() {
+            if let Some(handled) = self.virtual_focus_group_key(app, ev, shown, i, g, &items, tx) {
+                if handled { return true; }
+            } else if !items.is_empty() {
                 let vertical = VERTICAL_ROLES.contains(&self.tree.nodes[g].role());
                 // A right-to-left row's first item is at its right: Left goes on to the next.
                 let (back, ahead) = if self.tree.nodes[g].flow() == crate::el::Flow::Rtl { (Key::Right, Key::Left) } else { (Key::Left, Key::Right) };
@@ -642,9 +685,10 @@ impl RuntimeCore {
                 } else { None };
                 if let Some(next) = next {
                     let target = items[next];
-                    let n = &self.tree.nodes[target];
-                    let follows = n.role() == "radio" || n.role() == "tab" || self.tree.nodes[g].focus.follows;
-                    let action = follows.then(|| n.handlers.on_press.clone()).flatten();
+                    let action = self
+                        .roving_follows(g, target)
+                        .then(|| self.tree.nodes[target].handlers.on_press.clone())
+                        .flatten();
                     self.focus_and_reveal(app, target, tx);
                     if let Some(f) = action {
                         f(app.states(), tx);
@@ -699,7 +743,7 @@ impl RuntimeCore {
     /// The item Page Down (or Up) moves to from `items[pos]`: the farthest one still inside a
     /// viewport's height of it, as a list's highlight pages in AppKit, at least one item on and
     /// stopping at the ends. Without a scroll view around it, the last (or first).
-    fn page_item(&self, items: &[usize], pos: usize, down: bool) -> usize {
+    pub(super) fn page_item(&self, items: &[usize], pos: usize, down: bool) -> usize {
         let at = &self.tree.nodes[items[pos]];
         let page = std::iter::successors(at.parent(), |&p| self.tree.nodes[p].parent())
             .find(|&p| self.tree.nodes[p].scroll.is_some()).map_or(f32::INFINITY, |v| self.tree.nodes[v].local.h);

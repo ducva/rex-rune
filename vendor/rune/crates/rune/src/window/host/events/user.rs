@@ -52,7 +52,7 @@ impl Host {
                 }
                 crate::window::host::gpu_loss::LatchedWakeAction::NonGpuShell => match event {
                     WakeEvent::Focus(_) => self.focus(event_loop),
-                    WakeEvent::Flash(_, on) => self.flash(on),
+                    WakeEvent::Flash(_, attention) => self.flash(attention),
                     WakeEvent::Position(_, position) => self.set_position(event_loop, position),
                     WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
                     WakeEvent::OuterFrame(_, position, size) => self.set_outer_frame(event_loop, position, size),
@@ -65,6 +65,7 @@ impl Host {
                     WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
                     WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
                     WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
+                    WakeEvent::SystemChrome(_, chrome) => self.set_system_chrome(chrome),
                     WakeEvent::Opacity(_, req) => self.set_window_opacity_immediate(req),
 
                     _ => {}
@@ -105,8 +106,13 @@ impl Host {
             WakeEvent::App(_) => {
                 self.app_woken.clear();
                 super::super::render::poll_subtree_captures(self);
+                #[cfg(target_os = "macos")]
+                let wake_redraw = self.drain_native_view_focus();
+                #[cfg(target_os = "windows")]
+                let wake_redraw = self.drain_native_view_focus()
+                    | self.win.as_mut().is_some_and(Win::take_cpu_present_failed_wake);
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
-                if self.drain_native_view_focus() {
+                if wake_redraw {
                     self.reset_frame_hold();
                     if let Some(w) = self.win.as_mut() {
                         crate::window::Presented::invalidate(&mut w.presented);
@@ -152,7 +158,7 @@ impl Host {
                 self.shell(event_loop);
             }
             WakeEvent::Focus(_) => self.focus(event_loop),
-            WakeEvent::Flash(_, on) => self.flash(on),
+            WakeEvent::Flash(_, attention) => self.flash(attention),
             WakeEvent::Position(_, position) => self.set_position(event_loop, position),
             WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
             WakeEvent::OuterFrame(_, position, size) => self.set_outer_frame(event_loop, position, size),
@@ -167,6 +173,7 @@ impl Host {
             WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
             WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
             WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
+            WakeEvent::SystemChrome(_, chrome) => self.set_system_chrome(chrome),
             WakeEvent::Opacity(_, req) => self.queue_opacity_request(req),
             WakeEvent::BindOpacity(_, bound) => self.bind_window_opacity(*bound),
 
@@ -192,13 +199,16 @@ impl Host {
                 let Some(outcome) = self.win.as_mut().map(|w| {
                     let outcome = w.native.slot.came_back(ticket);
                     outcome.apply_quiet_timer(&mut w.timer_frame);
-                    if matches!(outcome, crate::window::win32::slot::CameBack::Ready) {
+                    if outcome.is_compositor_signal() {
                         let _ = w.note_settle_pace_compositor_feedback();
                     }
                     outcome
                 }) else {
                     return;
                 };
+                if outcome == crate::window::win32::slot::CameBack::RecreateSurface {
+                    let _ = self.recreate_surface_same_device();
+                }
                 if outcome.should_drain_input() && self.run_immediate_dispatch(event_loop) {
                     // Never park a pending slot liveness re-check behind `Tx::hold_frame`.
                     self.reset_frame_hold();
@@ -236,7 +246,7 @@ impl Host {
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             WakeEvent::InspectSocket => {}
-            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::QuitCleanup | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) | WakeEvent::ClipboardChange => {}
+            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::QuitCleanup | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) | WakeEvent::ClipboardChange | WakeEvent::MemoryWarning | WakeEvent::NetworkStatus(_) | WakeEvent::ClockChange(_) => {}
         }
     }
 

@@ -143,6 +143,7 @@ impl Host {
             return;
         };
         let slot = Arc::new(Mutex::new(None));
+        let frame_latency = crate::window::window_frame_latency(self.frame_latency, &w.window);
         let (out, handle, srgb, wide_color, wide_color_blend, vsync, size) = (slot.clone(), self.native_handle.clone(), self.app.rt().srgb_blend(), self.wide_color, self.wide_color_blend, self.vsync, (w.config.width, w.config.height));
         // What the window draws, for the GPU thread's first frame of its own (`warm_frame`): each CPU
         // frame until then replaces it.
@@ -152,7 +153,7 @@ impl Host {
         let hwnd = hwnd as isize;
         let spawned = std::thread::Builder::new().name("rune-gpu-window".into()).spawn(move || {
             if below { lower_priority(); }
-            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, features, &instances, defer_software, direct_warp_hwnd));
+            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, frame_latency, features, &instances, defer_software, direct_warp_hwnd));
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             handle.send(WakeEvent::GpuReady);
         });
@@ -393,7 +394,7 @@ impl Host {
             renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
             renderer.set_backdrop_filters(rt.backdrop_filters());
             renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
-            renderer.draw(&mut enc, &view, rt.clear_color());
+            renderer.draw(&mut enc, &view, rt.clear_color_for([size.0 as f32, size.1 as f32]));
         }
         // Keep `resident_caches` empty while `HandingOver` so a subsequent CPU redraw never sees
         // GPU-only elisions; normal GPU frames repopulate it once committed to `SurfaceMode::Gpu`.
@@ -431,7 +432,7 @@ impl Host {
         }
         gpu.queue.present(frame);
         self.terminal_loss.note_frame_texture_released_direct();
-        l.native.slot.presented();
+        l.native.slot.presented_surface(l.surface.as_ref());
         let flag = Arc::new(AtomicBool::new(false));
         let set = flag.clone();
         gpu.queue.on_submitted_work_done(move || set.store(true, Ordering::Release));
@@ -577,6 +578,7 @@ impl Host {
         {
             let rt = self.app.rt_mut();
             rt.set_renderer_kind(crate::RendererKind::Cpu);
+            rt.reset_shader_statuses();
             if permanently_failed {
                 rt.set_render_tier(Some(crate::RenderTier::SoftwareCpu));
             }

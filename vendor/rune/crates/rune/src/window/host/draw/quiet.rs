@@ -7,13 +7,19 @@ use super::*;
 /// A loop-only step for the frame presented at `at` (`Runtime::loop_step`): the instances it
 /// wrote and the seconds it stepped, or why it takes an ordinary frame. The frame clock takes
 /// the step only when the runtime does.
-pub(super) fn loop_step(
+///
+/// Bracketed in [`crate::frame::profile::Phase::Paint`] so `FrameDecision::LoopOnly` instance
+/// patching attributes to `FrameStage::Paint` instead of uninstrumented `FrameStage::Runtime`.
+pub(in crate::window) fn loop_step(
     clock: &mut FrameClock,
     rt: &mut RuntimeCore,
     at: Instant,
 ) -> Result<(Vec<u32>, f64), &'static str> {
     let dt = at.saturating_duration_since(clock.last()).as_secs_f64();
-    let patched = rt.loop_step(dt)?;
+    let patched = {
+        let _paint = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Paint);
+        rt.loop_step(dt)?
+    };
     clock.frame_step(at, true);
     rt.frame.set_frame_target(at);
     Ok((patched, dt))
@@ -244,7 +250,9 @@ impl WindowFrame<'_> {
         {
             self.state.frame_time = Some(at);
         }
-        if self.host.flush_edr_for_frame() {
+        let edr_changed = self.host.flush_edr_for_frame();
+        let shaders_changed = self.host.flush_element_shader_statuses();
+        if edr_changed || shaders_changed {
             self.state.frame_decision = crate::window::surface::FrameDecision::Full;
         }
         let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
@@ -367,6 +375,9 @@ impl WindowFrame<'_> {
             menu_scheme,
         );
         crate::haptics::flush_live(self.host.app.rt_mut(), !self.state.hidden);
+        if let Some((gpu, renderer)) = &mut self.host.gpu {
+            crate::frame::host_step::watch_element_shaders(renderer, gpu, self.host.app.rt_mut());
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.host.sync_wayland_drop();
         let now = self.state.now.unwrap_or_else(crate::time::now);

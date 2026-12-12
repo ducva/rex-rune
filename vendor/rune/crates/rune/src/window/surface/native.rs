@@ -20,6 +20,9 @@ pub(in crate::window) struct Native {
     pub(in crate::window) shadow: Option<crate::platform::macos::window_shape::Shadow>,
     /// Holds `NSWindow.contentAspectRatio` across AppKit live-resize notifications.
     pub(in crate::window) aspect_ratio: crate::platform::macos::AspectRatio,
+    /// Active AppKit `NSApplication` user-attention request ID, cancelled on replacement,
+    /// `request_attention(None)` / `flash(false)`, hide, or drop.
+    pub(in crate::window) attention: crate::platform::macos::attention::UserAttention,
     /// Last opaque `NSWindow.backgroundColor` synced from `RuntimeCore::clear_color()`.
     pub(in crate::window) background_color: crate::platform::macos::background::WindowBackgroundSync,
     pub(in crate::window) panel: Option<crate::platform::macos::Panel>,
@@ -211,6 +214,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) drop_target: Option<crate::platform::win32::drop_target::DropTarget>,
     /// Per-window `IDirectManipulation` controller for Precision Touchpad scroll inertia and pinch.
     pub(in crate::window) direct_manipulation: Option<crate::platform::win32::direct_manipulation::DirectManipulation>,
+    /// Per-window `IFrameworkInputPane` observer and `ITipInvocation` touch-keyboard bridge.
+    pub(in crate::window) input_pane: crate::platform::win32::input_pane::InputPaneSlot,
     /// Cached DWM system backdrop state for this live `HWND` (`platform::win32::backdrop`).
     pub(in crate::window) backdrop: crate::platform::win32::backdrop::BackdropTracker,
     /// Last observed maximized state, so maximize/unmaximize transitions re-apply an active DWM

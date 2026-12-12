@@ -319,7 +319,18 @@ pub(crate) const TYPE_SELECT_PAUSE: f64 = 1.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::runtime) enum FocusRequest {
     Blur,
-    Focus(String, bool, crate::el::FocusAsk),
+    Focus(Option<String>, String, bool, crate::el::FocusAsk),
+}
+
+/// Deferred focus transfer to an unmounted virtual list row being scrolled into view by
+/// `focus_group` navigation (`Arrow`, `Home`, `End`, `PageUp`/`PageDown`, type-select).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct PendingVirtualFocus {
+    pub(in crate::runtime) group_path: String,
+    pub(in crate::runtime) list_path: String,
+    pub(in crate::runtime) row_key: String,
+    pub(in crate::runtime) prefer_last: bool,
+    pub(in crate::runtime) ring: bool,
 }
 
 /// A list's type-select: nothing typed, or a prefix and when its last letter arrived.
@@ -474,8 +485,10 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) focus_before_commit: Option<String>,
     /// `Tx::focus*` or `Tx::blur`: the focus change the next commit applies.
     pub(in crate::runtime) focus_request: Option<FocusRequest>,
-    /// `Tx::focus_when_shown` still waiting for its element: the key and whether its ring shows.
-    pub(in crate::runtime) focus_owed: Option<(String, bool)>,
+    /// `Tx::focus_when_shown*` still waiting for its element: optional ancestor scope key, target key, and whether its ring shows.
+    pub(in crate::runtime) focus_owed: Option<(Option<String>, String, bool)>,
+    /// Deferred focus transfer into an unmounted virtual list row scrolled in by `focus_group` nav.
+    pub(in crate::runtime) pending_virtual_focus: Option<PendingVirtualFocus>,
     /// Focused text fields that unmounted without being blurred: while another field holds focus,
     /// remounting one with its old `focused = true` flag does not steal focus back.
     pub(super) unmounted_focused: Vec<std::sync::Weak<crate::edit::History>>,
@@ -512,6 +525,10 @@ pub(crate) struct KeyboardState {
     focus_returned: bool,
     /// Whether the most recently dispatched key press was consumed by a Rune handler or editor.
     last_key_consumed: bool,
+    /// Re-entrancy guard active while `perform_magic_tap` is dispatching.
+    pub(in crate::runtime) in_magic_tap: bool,
+    /// Re-entrancy guard active while `back_gesture` is dispatching.
+    pub(in crate::runtime) in_back_gesture: bool,
     /// Platform first-responder handoff state machine for hosted `El::native_view` containers.
     pub(crate) native_view_focus: crate::native_view::focus::NativeViewFocus,
 }
@@ -545,8 +562,11 @@ impl KeyboardState {
             focus_before_commit: None,
             focus_request: None,
             focus_owed: None,
+            pending_virtual_focus: None,
             focus_returned: false,
             last_key_consumed: false,
+            in_magic_tap: false,
+            in_back_gesture: false,
             native_view_focus: crate::native_view::focus::NativeViewFocus::default(),
             unmounted_focused: Vec::new(),
             synced_inputs: rustc_hash::FxHashMap::default(),

@@ -15,7 +15,14 @@ impl types::TreeState {
                     let m = t.matrix.map_or(0.0, |m| m[0] + m[1] * 2.0 + m[2] * 3.0 + m[3] * 4.0 + m[4] * 5.0 + m[5] * 6.0);
                     (t.scale_xy[0] - 1.0) * 7.0 + (t.scale_xy[1] - 1.0) * 11.0 + t.skew_xy[0] * 13.0 + t.skew_xy[1] * 17.0 + m
                 });
-                let persp = self.nodes[p].vis.rotate_y * 19.0 + self.nodes[p].vis.perspective * 0.001;
+                let t3d = self.nodes[p].vis.transform_3d().map_or(0.0, |t| {
+                    let r3 = t.rotate_3d.map_or(0.0, |r| r[0] * 29.0 + r[1] * 31.0 + r[2] * 37.0 + r[3] * 41.0);
+                    let m4 = t.matrix_4x4.map_or(0.0, |m| {
+                        m.iter().enumerate().fold(0.0, |acc, (k, &v)| acc + v * (k as f32 + 1.0))
+                    });
+                    r3 + m4
+                });
+                let persp = self.nodes[p].vis.rotate_y * 19.0 + self.nodes[p].vis.rotate_x * 23.0 + self.nodes[p].vis.perspective * 0.001 + t3d;
                 (k * self.nodes[p].static_scale * self.nodes[p].vis.uniform_scale_xy(), a + self.nodes[p].vis.rotate + af + persp + (ox - 0.5) + (oy - 0.5))
             });
         [t[0] * k + turn, t[1] * k + turn, (t[2] - t[0]) * k, (t[3] - t[1]) * k]
@@ -43,9 +50,11 @@ impl RuntimeCore {
             && let Some(a) = &nodes[anc].above
             && let Some(k) = anchor_index(nodes, anc, a)
         {
-            let at = sticky::anchored_target(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, k, self.viewport);
+            let inset_win = self.anchor_window_bounds(false);
+            let at = sticky::anchored_target(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, k, self.viewport, inset_win);
             let b = anchor::boundary_index(nodes, anc);
-            let bounds = anchor::anchor_bounds(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport);
+            let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
+            let bounds = anchor::anchor_bounds(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport, win);
             let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
             let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
             sx += f64::from(ax - nodes[anc].target[0]);
@@ -88,7 +97,8 @@ impl RuntimeCore {
         let a = n.above.as_ref()?;
         let j = anchor_index(nodes, i, a)?;
         let b = anchor::boundary_index(nodes, i);
-        Some(anchor::resolved_placement(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, (n.local.w, n.local.h), self.viewport))
+        let inset_win = self.anchor_window_bounds(false);
+        Some(anchor::resolved_placement(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, (n.local.w, n.local.h), self.viewport, inset_win))
     }
 
     /// Checks `reads` (the last view's when `None`) against `nodes` (the current frame's when

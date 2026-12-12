@@ -11,12 +11,16 @@ pub(crate) mod gpu_recovery;
 pub(crate) mod handover_machine;
 pub(crate) mod in_canvas;
 pub(crate) mod islands;
+pub(crate) mod lifecycle;
 pub(crate) mod page_fonts;
+pub(crate) mod panic;
 pub(crate) mod platform_events;
 pub(crate) mod pointer_telemetry;
 pub(crate) mod present;
+pub(crate) mod raf_wake;
 pub(crate) mod startup;
 pub(crate) mod viewport_keyboard;
+pub(crate) mod wasm_worker;
 
 #[allow(unused_imports)]
 pub(crate) use startup::{
@@ -501,6 +505,7 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     let dev_state = app.dev_state.take();
     let transparent = app.window_options.transparent;
     let color_scheme = app.color_scheme;
+    let confirm_leave = app.confirm_leave;
     let compositor = app.compositor.take();
     let on_frame_drawn = app.on_frame_drawn.take();
     let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
@@ -512,6 +517,7 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
     rt.core_mut().transparent = transparent;
     rt.core_mut().host.set_color_scheme(color_scheme);
+    rt.core_mut().host.confirm_leave.seed(confirm_leave);
     // Live values wake on their own lane so a value already drawn in the frame that published
     // it does not trigger Wake::App's invalidate and redundant redraw.
     rt.set_live_waker(live_wake);
@@ -540,6 +546,7 @@ pub(crate) fn start_web_runtime<S: 'static>(
     {
         let transparent = app.window_options.transparent;
         let color_scheme = app.color_scheme;
+        let confirm_leave = app.confirm_leave;
         let compositor = app.compositor.take();
         let on_frame_drawn = app.on_frame_drawn.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
@@ -548,6 +555,7 @@ pub(crate) fn start_web_runtime<S: 'static>(
         let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
         rt.core_mut().transparent = transparent;
         rt.core_mut().host.set_color_scheme(color_scheme);
+        rt.core_mut().host.confirm_leave.seed(confirm_leave);
         // Live values wake on their own lane so a value already drawn in the frame that published
         // it does not trigger Wake::App's invalidate and redundant redraw.
         rt.set_live_waker(live_wake);

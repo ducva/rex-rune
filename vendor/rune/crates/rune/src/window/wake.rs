@@ -16,7 +16,7 @@ pub(crate) enum WakeEvent {
     Window(usize, WindowRequest),
     Focus(usize),
     #[cfg(not(target_arch = "wasm32"))]
-    Flash(usize, bool),
+    Flash(usize, Option<Attention>),
     Position(usize, (i32, i32)),
     LogicalPosition(usize, (f64, f64)),
     OuterFrame(usize, (f64, f64), (f32, f32)),
@@ -34,6 +34,7 @@ pub(crate) enum WakeEvent {
     SizeLimits(usize, crate::window::spec::WindowSizeLimits),
     AspectRatio(usize, Option<(f32, f32)>),
     KeepAwake(usize, bool),
+    SystemChrome(usize, crate::SystemChrome),
     /// App-wide color scheme changed (`AppHandle::set_color_scheme`): every host syncs with
     /// `app_color_scheme()`.
     #[cfg(not(target_arch = "wasm32"))]
@@ -101,6 +102,22 @@ pub(crate) enum WakeEvent {
     /// OS clipboard changed (`crate::clipboard::watch`); delivered to every live host's `App::on_clipboard_change`.
     #[cfg(not(target_arch = "wasm32"))]
     ClipboardChange,
+    /// Desktop OS memory-pressure warning (`crate::platform::memory_pressure`); trims Rune's own
+    /// caches and runs `App::on_rest` / `App::on_memory_warning` on every live host.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    MemoryWarning,
+    /// OS network reachability or path change (`crate::platform::network`); delivered to every
+    /// live host's `Cx::network_status` and `App::on_network_change`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
+    NetworkStatus(crate::NetworkStatus),
+    /// System wall-clock, time-zone, or sleep/wake change (`crate::clock`); updates
+    /// `Cx::clock_generation`, invalidates views/memos, re-evaluates wall-clock deadlines, and
+    /// runs `App::on_clock_change` on every live host.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
+    ClockChange(crate::ClockChangeKind),
     /// Windows: system effects policy changed (Transparency effects, Energy/Battery Saver,
     /// `CompositionCapabilities`, High Contrast, or Remote Desktop); every host reconciles
     /// `El::system_material` native vs fallback state.
@@ -263,6 +280,14 @@ pub(crate) trait AnyHost {
     fn has_clipboard_change_hook(&self) -> bool { false }
     /// Runs `App::on_clipboard_change` as an update.
     fn clipboard_change_hook(&mut self, _event_loop: &ActiveEventLoop) {}
+    /// Trims caches and runs `App::on_rest` / `App::on_memory_warning` on desktop memory pressure.
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {}
+    /// Whether this live host watches network status (`App::on_network_change` or `Cx::network_status`).
+    fn wants_network_watch(&self) -> bool { false }
+    /// Delivers a host network reachability update to `Cx::network_status` and `App::on_network_change`.
+    fn network_status_changed(&mut self, _event_loop: &ActiveEventLoop, _status: crate::NetworkStatus) {}
+    /// Delivers a system wall-clock, time-zone, or sleep/wake notification to this host.
+    fn clock_change(&mut self, _event_loop: &ActiveEventLoop, _kind: crate::ClockChangeKind) {}
     /// Applies what was asked of it through its handle since the last wake, now rather than
     /// when that wake arrives.
     fn apply_pending(&mut self, _event_loop: &ActiveEventLoop) {}

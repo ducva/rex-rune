@@ -254,6 +254,11 @@ impl<S: 'static> SharedRuntime<S> {
         &self.core
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn has_on_back_gesture(&self) -> bool {
+        self.hooks.as_ref().is_some_and(|h| h.on_back_gesture.is_some())
+    }
+
     /// This window's retained tree. Panics while [`Self::with_runtime_temporarily`] has lent it.
     #[inline(always)]
     pub(crate) fn core_mut(&mut self) -> &mut RuntimeCore {
@@ -516,12 +521,16 @@ pub(crate) fn shared_window_parts<S: 'static>(
     hooks.on_focus = spec.on_focus;
     hooks.on_mods = spec.on_mods;
     hooks.on_visibility = spec.on_visibility;
+    hooks.on_network_change = spec.on_network_change;
+    core.host.has_on_network_change = spec.on_network_change.is_some();
+    hooks.on_clock_change = spec.on_clock_change;
     hooks.on_frame_landed = spec.on_frame_landed.as_ref().map(|f| {
         let f = std::sync::Arc::clone(f);
         std::rc::Rc::new(move |s: &mut S, landed: crate::FrameLanded, tx: &mut Tx| f(s, landed, tx)) as crate::app::OnFrameLanded<S>
     });
     core.host.has_on_frame_landed = hooks.on_frame_landed.is_some();
     hooks.on_ime = spec.on_ime;
+    hooks.on_back_gesture = spec.on_back_gesture;
     hooks.turn_scope = turn_scope;
 
     (core, hooks)

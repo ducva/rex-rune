@@ -179,6 +179,9 @@ pub(crate) struct ElRare {
     pub(crate) virtual_axis: Option<crate::el::virtual_list::VirtualAxis>,
     /// 2D wrapped virtual grid configuration (`El::virtual_grid` / `El::virtual_grid_cols`).
     pub(crate) virtual_grid: Option<crate::el::virtual_list::VirtualGridSpec>,
+    /// Sorted, deduplicated full-width row entries (`El::virtual_grid_full_rows` /
+    /// `El::virtual_grid_sections`).
+    pub(crate) virtual_grid_full_rows: Option<Rc<[crate::el::virtual_list::GridFullRow]>>,
     /// Rows `El::virtual_rows` builds at layout time, in place of `children`.
     pub(crate) virtual_rows: Option<Rc<crate::el::virtual_rows::RowSource>>,
     /// [`El::virtual_rows_version`](crate::El::virtual_rows_version), hashed.
@@ -199,8 +202,12 @@ pub(crate) struct ElRare {
     pub(crate) virtual_row_estimates_version: Option<u64>,
     /// [`El::virtual_row_set_pos`](crate::El::virtual_row_set_pos).
     pub(crate) virtual_row_set_pos: Option<crate::el::virtual_rows::RowSetPos>,
+    /// [`El::virtual_row_labels`](crate::El::virtual_row_labels).
+    pub(crate) virtual_row_labels: Option<crate::el::virtual_rows::RowLabels>,
     /// [`El::virtual_sticky_headers`](crate::El::virtual_sticky_headers), sorted and deduplicated row indices.
     pub(crate) virtual_sticky_headers: Option<Rc<[usize]>>,
+    /// [`El::visible_rows_inset`](crate::El::visible_rows_inset), clamped `(start, end)` occlusion inset in points.
+    pub(crate) virtual_visible_inset: Option<(f32, f32)>,
     /// [`El::virtual_items`](crate::El::virtual_items): app-windowed keyed item source.
     pub(crate) virtual_items: Option<Rc<dyn crate::el::items::VirtualItems>>,
     /// [`El::retained`](crate::El::retained): opt-in keyed retained reactive boundary.
@@ -224,6 +231,8 @@ pub(crate) struct ElRare {
     pub(crate) help_delay: Option<f64>,
     /// `El::help_anchor`: key or key path of the element the tooltip places against.
     pub(crate) help_anchor: Option<String>,
+    /// `El::large_content`: iOS Large Content Viewer title and optional icon.
+    pub(crate) large_content: Option<Box<crate::el::LargeContentSpec>>,
     pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
     pub(crate) native_view: Option<crate::NativeView>,
     /// `El::aspect_fit`'s width over height; 0 when unset.
@@ -279,16 +288,20 @@ impl Empty for ElRare {
             fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0,
             anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false,
             drag_auto_scroll: None,
+            overscroll_x: crate::el::OverscrollBehavior::Auto,
+            overscroll_y: crate::el::OverscrollBehavior::Auto,
+            keyboard_dismiss: crate::el::KeyboardDismissMode::None,
         },
         growth: None, virtual_estimate: None, virtual_axis: None, virtual_grid: None,
+        virtual_grid_full_rows: None,
         virtual_rows: None, virtual_rows_version: None, virtual_rows_append_only: false,
         virtual_selection_skip_eager: false, virtual_overscan: None, virtual_row_heights: None,
         virtual_row_heights_version: None, virtual_row_estimates: None,
-        virtual_row_estimates_version: None, virtual_row_set_pos: None,
-        virtual_sticky_headers: None, virtual_items: None, retained: None, retained_layer: None,
+        virtual_row_estimates_version: None, virtual_row_set_pos: None, virtual_row_labels: None,
+        virtual_sticky_headers: None, virtual_visible_inset: None, virtual_items: None, retained: None, retained_layer: None,
         expanded_memo: None, memo_identity: None, virtual_flat: VirtualFlat::None, glide: None,
         help_icons: Vec::new(), help_cut_target: None, help_cut_rest: 0, help_delay: None,
-        help_anchor: None, material: None, native_view: None, aspect_fit: 0.0, list_disc: None,
+        help_anchor: None, large_content: None, material: None, native_view: None, aspect_fit: 0.0, list_disc: None,
         data: Vec::new(),
         #[cfg(debug_assertions)]
         scroll_source: None,
