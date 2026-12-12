@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.19.0 - 2026-12-12
+
+Group tabs by state and find terminals across connected machines, including unnamed tabs (#276, #342, #343, #347). Switch back to a session already open on another host without the 150 ms pause (#345, #349). You can also turn on terminal ligatures at zero character spacing (#328, #335) and hide toolbar buttons to make room for tabs (#323, #332). With toolbar buttons hidden, the experimental Split workspace button keeps its divider beside right-side window buttons (#333, #334). This release keeps CJK and fallback glyphs centred at non-zero Character spacing (#337, #344), marks the host filter in Commands with a chevron (#348), and advances Rune from `9917f7d5` to `541435f0` (#331, #336, #346).
+
 ### Added
 
 - **Tabs by state ([#276](https://github.com/shuv1337/rex-rune/issues/276)):** Settings → Interface → Tab position → By state groups terminals across connected machines under Needs you, Idle, Running, Paused and Done. While the sidebar is open, Ctrl K (Cmd K on Mac) finds a terminal by name, machine or message, including those hidden by the host filter. Contributed by [@rubas](https://github.com/rubas).
@@ -17,6 +21,11 @@
 - **Rune `541435f0`:** Advances Rune, `rune-kit`, `rune-theme-opencode` and the four applicable registry patches from `9eb34a72` by 173 commits. Rune can reuse glyphs during fixed-scale motion on slower GPUs, copy growing glyph atlases on the GPU and redraw less when panels move or scroll ([#6332](https://github.com/anomalyco/rune/pull/6332), [#6400](https://github.com/anomalyco/rune/pull/6400), [#6402](https://github.com/anomalyco/rune/pull/6402)). Per-family OpenType defaults ([#6331](https://github.com/anomalyco/rune/pull/6331)) leave terminal ligatures opt-in and kerning off. The five standing Rune patches and the [#271](https://github.com/shuv1337/rex-rune/issues/271) AT-SPI fix carry forward.
 - **Rune `9eb34a72`:** Advances Rune, `rune-kit`, `rune-theme-opencode` and the four applicable registry patches from `2b7af1de` by 216 commits. Rune prefers native Wayland clipboard access when XWayland is also present ([#6100](https://github.com/anomalyco/rune/pull/6100)), avoids resetting idle Linux input methods on focus changes ([#6070](https://github.com/anomalyco/rune/pull/6070)), and starts the Linux accessibility adapter after the first frame ([#6088](https://github.com/anomalyco/rune/pull/6088)). Rune text quantizes monospace CJK advances and avoids overlapping highlights on adjacent selected lines ([#6067](https://github.com/anomalyco/rune/pull/6067), [#6093](https://github.com/anomalyco/rune/pull/6093)); the terminal still uses Ghostty's cell grid. Rex drops unused Ogg decoding and no longer links `rune-media` ([#6053](https://github.com/anomalyco/rune/pull/6053)). The five standing Rune patches and the [#271](https://github.com/shuv1337/rex-rune/issues/271) AT-SPI fix carry forward.
 - **Rune `2b7af1de`:** Advances Rune, `rune-kit`, `rune-theme-opencode` and the four remaining upstream registry patches from `9917f7d5` by 602 commits. On Linux, Rune can fall back to hardware OpenGL/GLES when hardware Vulkan is unavailable; it still tries Vulkan first and loads EGL lazily ([#5513](https://github.com/anomalyco/rune/pull/5513)). On macOS, Rune reads AppKit's live appearance under Appearance Auto, so Rex's system theme can follow automatic light and dark changes even when the stored preference is stale ([#5555](https://github.com/anomalyco/rune/pull/5555)). `rune-kit` keeps its existing API as a facade over `rune-kit-core` ([#5485](https://github.com/anomalyco/rune/pull/5485)), and Nix stages the shaders `rune-paint` reads from the new `rune-render` crate ([#5377](https://github.com/anomalyco/rune/pull/5377)). All five standing Rex patches carry forward; the fix for scrolled-in AT-SPI rows ([#271](https://github.com/shuv1337/rex-rune/issues/271)) now lives in the renamed `rune-accesskit-atspi-common` adapter ([#4613](https://github.com/anomalyco/rune/pull/4613)). `wayland-csd-frame` and `audio-decode` stay off.
+
+### Fixed
+
+- With non-zero Character spacing, CJK and fallback glyphs stay centred in their terminal cells and strikethroughs run continuously across them ([#337](https://github.com/shuv1337/rex-rune/issues/337), [#344](https://github.com/shuv1337/rex-rune/pull/344)).
+- In Commands, **Filter sidebar hosts…** now shows a chevron to indicate that it opens a menu ([#348](https://github.com/shuv1337/rex-rune/pull/348)).
 
 ## 0.18.0 - 2026-12-10
 
