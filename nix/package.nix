@@ -117,6 +117,12 @@ rustPlatform.buildRustPackage {
     vendor="''${cargoDepsCopy:?}"
     paint="$vendor/rune-paint-0.0.1"
     shaders="$vendor/rune-render-0.0.1/src/shaders"
+    for dir in "$paint" "$shaders"; do
+      if [ ! -d "$dir" ]; then
+        echo "Missing Rune shader staging directory: $dir. Check the vendored Rune layout in nix/package.nix." >&2
+        exit 1
+      fi
+    done
     mkdir -p "$paint/shaders"
     for shader in clip shader outline layer_blur backdrop_blur backdrop_composite; do
       cp "$shaders/$shader.wgsl" "$paint/shaders/"
