@@ -508,6 +508,12 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         } else if let Some(deadline) = term.opening_deadline() {
             tx.wake_after(deadline.saturating_duration_since(now));
         }
+        if term.release_held_images(now) {
+            changed = true;
+        }
+        if let Some(deadline) = term.held_image_deadline(now) {
+            tx.wake_after(deadline.saturating_duration_since(now));
+        }
     }
     if s.settings.terminal.local_echo != rex_rune::settings::terminal::LocalEcho::Off {
         let active = s
