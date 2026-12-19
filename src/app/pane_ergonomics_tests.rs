@@ -430,11 +430,155 @@ fn compact_outline_overlays_foreign_background_without_changing_content() {
                     .all(|(i, _)| i < index),
                 "outline paints after terminal descendants"
             );
+            let divider = elements
+                .iter()
+                .rposition(|e| e.key.as_deref() == Some("divider-line"));
+            assert!(
+                divider.is_some_and(|i| i < index),
+                "outline paints after the divider line"
+            );
         }
         assert_eq!(rect(&rt, "grid:block:b"), grid_before);
         assert_eq!(content(&rt), before);
         assert!(sent.is_empty() && host.is_empty() && rt.state.claimed.is_empty());
     }
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn compact_outline_paints_above_each_split_divider_and_on_the_seam_side() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    for direction in ["horizontal", "vertical"] {
+        for focused in ["block:b", "block:c"] {
+            let (mut ws, host) = tabbed_workspace("split");
+            ws.settings.pane_density = PaneDensity::Compact;
+            ws.settings.pane_header = PaneHeader::Hidden;
+            ws.settings.interface.highlight_active_pane = Some(true);
+            {
+                let window = &mut ws.hosts[0].model.views.get_mut("s").unwrap().windows[1];
+                window.focused_block_id = Some(focused.to_owned());
+                window.layers[0]
+                    .layout
+                    .as_mut()
+                    .unwrap()
+                    .split
+                    .as_mut()
+                    .unwrap()
+                    .direction = if direction == "horizontal" {
+                    rexrs::api::Direction::Horizontal
+                } else {
+                    rexrs::api::Direction::Vertical
+                };
+            }
+            let (sender, sent) = flume::unbounded();
+            framed_terminal(&mut ws, focused, &sender, b"unchanged");
+            let mut rt = runtime(ws);
+            settle(&mut rt);
+            let elements = rt.elements();
+            let at = |key: &str| {
+                elements
+                    .iter()
+                    .position(|e| !e.exiting && e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} for {direction} {focused}"))
+            };
+            let ring = at(&format!("pane-outline:{focused}"));
+            assert_eq!(
+                elements[ring].rect,
+                elements[at(&format!("pane:{focused}"))].rect
+            );
+            assert!(
+                at("divider-line") < ring,
+                "compact divider covers the outline for a {direction} split with {focused} focused"
+            );
+            let (before, after) = (
+                elements[at("pane:block:b")].rect,
+                elements[at("pane:block:c")].rect,
+            );
+            let divider = elements[at("divider-line")].rect;
+            if direction == "horizontal" {
+                assert_eq!(before[0] + before[2], after[0]);
+                assert_eq!(divider[0], after[0]);
+                assert_eq!(divider[3], before[3]);
+            } else {
+                assert_eq!(before[1] + before[3], after[1]);
+                assert_eq!(divider[1], after[1]);
+                assert_eq!(divider[2], before[2]);
+            }
+            assert!(sent.is_empty() && host.is_empty() && rt.state.claimed.is_empty());
+            std::fs::remove_file(&rt.state.settings_path).ok();
+        }
+    }
+}
+
+#[test]
+fn compact_outline_with_full_window_zoom_and_floating_layers() {
+    let _families = rune::text::with_families("Inter", "Inter");
+    // Full-window zoom has no dividers; the separately emitted ring still paints after the card.
+    let (mut ws, host) = tabbed_workspace("split");
+    ws.settings.pane_density = PaneDensity::Compact;
+    ws.settings.pane_header = PaneHeader::Hidden;
+    ws.settings.interface.highlight_active_pane = Some(true);
+    {
+        let window = &mut ws.hosts[0].model.views.get_mut("s").unwrap().windows[1];
+        window.focused_block_id = Some("block:c".into());
+        window.zoomed_block_id = Some("block:c".into());
+    }
+    let (sender, sent) = flume::unbounded();
+    framed_terminal(&mut ws, "block:c", &sender, b"zoomed");
+    let mut rt = runtime(ws);
+    rt.update(|s, _| s.drop_hover = Some(s.term_key("block:c")));
+    settle(&mut rt);
+    let elements = rt.elements();
+    let at = |elements: &[rune::ElementInfo], key: &str| {
+        elements
+            .iter()
+            .position(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    let ring = at(&elements, "pane-outline:block:c");
+    assert!(at(&elements, "pane:block:c") < ring);
+    assert!(
+        elements
+            .iter()
+            .all(|e| e.key.as_deref() != Some("divider-line"))
+    );
+    assert!(sent.is_empty() && host.is_empty());
+    std::fs::remove_file(&rt.state.settings_path).ok();
+
+    // A tiled split keeps its outline above its divider and below a floating layer.
+    let (mut ws, host) = tabbed_workspace("split");
+    ws.settings.pane_density = PaneDensity::Compact;
+    ws.settings.pane_header = PaneHeader::Hidden;
+    ws.settings.interface.highlight_active_pane = Some(true);
+    {
+        let window = &mut ws.hosts[0].model.views.get_mut("s").unwrap().windows[1];
+        window.focused_block_id = Some("block:c".into());
+        window.layers.push(
+            serde_json::from_value(serde_json::json!({
+                "layer_id": "float",
+                "kind": "floating",
+                "bounds": [0.2, 0.2, 0.5, 0.5],
+                "layout": {"block_id": "block:f"},
+                "blocks": [{"block_id": "block:f"}]
+            }))
+            .unwrap(),
+        );
+    }
+    let (sender, sent) = flume::unbounded();
+    framed_terminal(&mut ws, "block:c", &sender, b"tiled");
+    framed_terminal(&mut ws, "block:f", &sender, b"floating");
+    let mut rt = runtime(ws);
+    settle(&mut rt);
+    let elements = rt.elements();
+    let ring = at(&elements, "pane-outline:block:c");
+    assert!(at(&elements, "divider-line") < ring);
+    assert!(ring < at(&elements, "pane:block:f"));
+    assert!(
+        elements
+            .iter()
+            .all(|e| e.key.as_deref() != Some("pane-outline:block:f"))
+    );
+    assert!(sent.is_empty() && host.is_empty());
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
@@ -519,6 +663,54 @@ fn pane_ergonomics_draw() {
     rt.update(|_, tx| tx.scroll_center("pane-padding-y-larger"));
     settle(&mut rt);
     camera.snap(&mut rt, "panes-padding-settings");
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+/// Run alone with REX_TEST_SNAP_DIR. Compact splits with the right and lower panes focused.
+#[test]
+fn compact_outline_over_dividers_draw() {
+    let Some(mut camera) = Camera::new() else {
+        return;
+    };
+    let fonts = crate::app::fonts::load("IBM Plex Mono", &[]);
+    let _families = rune::text::with_families("Inter", "IBM Plex Mono");
+    let (mut ws, _host) = tabbed_workspace("split");
+    ws.settings.pane_density = PaneDensity::Compact;
+    ws.settings.pane_header = PaneHeader::Hidden;
+    ws.settings.interface.highlight_active_pane = Some(true);
+    ws.hosts[0].model.views.get_mut("s").unwrap().windows[1].focused_block_id =
+        Some("block:c".into());
+    let (sender, _sent) = flume::unbounded();
+    for block in ["block:b", "block:c"] {
+        framed_terminal(
+            &mut ws,
+            block,
+            &sender,
+            b"$ echo compact\r\nfocus outline over divider",
+        );
+    }
+    let mut rt = Runtime::with_text(
+        ws,
+        view,
+        (1024., 700.),
+        Env::new(true, 1.),
+        rune::text::TextSystem::new(fonts.files, fonts.families),
+    );
+    rt.on_key = Some(crate::app::input::on_key);
+    settle(&mut rt);
+    camera.snap(&mut rt, "compact-outline-horizontal");
+    rt.update(|s, _| {
+        s.hosts[0].model.views.get_mut("s").unwrap().windows[1].layers[0]
+            .layout
+            .as_mut()
+            .unwrap()
+            .split
+            .as_mut()
+            .unwrap()
+            .direction = rexrs::api::Direction::Vertical;
+    });
+    settle(&mut rt);
+    camera.snap(&mut rt, "compact-outline-vertical");
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
