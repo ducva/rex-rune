@@ -772,6 +772,7 @@ impl Settings {
         settings.font_size = settings.font_size.clamp(8., 48.);
         settings.pane_padding = settings.pane_padding.clamp(0., 32.);
         settings.interface.normalize();
+        settings.terminal.normalize();
         settings.normalize_recent_paths();
         let mut seen = HashSet::new();
         settings.pinned_tabs.retain(|p| {

@@ -83,7 +83,9 @@ fn keywords(page: Page, ssh_available: bool) -> &'static str {
             SettingsSection::Server => {
                 "active host connection version build process listeners tailscale tailnet sign in sign out members login pair pairing device qr"
             }
-            SettingsSection::Terminal => "font shell text padding",
+            SettingsSection::Terminal => {
+                "font shell text padding scroll speed wheel touchpad multiplier scrolling"
+            }
             SettingsSection::Shortcuts => "keys keyboard bindings keymap hotkeys",
             SettingsSection::Integrations => {
                 "agents skill hooks claude codex opencode pi agy antigravity"

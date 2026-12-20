@@ -263,6 +263,32 @@ fn selection_color(index: usize) -> SelectionColor {
     SelectionColor::ALL[index.min(SelectionColor::ALL.len() - 1)]
 }
 
+fn scroll_speed_text(multiplier: f32) -> String {
+    let mut value = format!("{multiplier:.2}");
+    while value.ends_with('0') && !value.ends_with(".0") {
+        value.pop();
+    }
+    format!("{value}×")
+}
+
+fn scrolling(s: &Workspace) -> El {
+    let multiplier = s.settings.terminal.scroll_multiplier();
+    section(
+        "Scrolling",
+        [card([setting(
+            "Scroll speed",
+            "Speed multiplier for mouse-wheel and touchpad scrolling; a wheel notch is 3 lines at 1×.",
+            stepper(
+                "scroll-speed",
+                scroll_speed_text(multiplier),
+                |s, _| s.change_scroll_multiplier(-1),
+                |s, _| s.change_scroll_multiplier(1),
+            )
+            .label("Scroll speed".to_owned()),
+        )])],
+    )
+}
+
 fn selection(s: &Workspace, inks: &Inks) -> El {
     let config = &s.settings.terminal;
     let mut sample = inks.sample(vec![vec![
@@ -569,6 +595,7 @@ pub fn terminal(s: &Workspace) -> El {
         ),
         cursor(s, &inks),
         keyboard(s),
+        scrolling(s),
         selection(s, &inks),
         section(
             "Default shell",

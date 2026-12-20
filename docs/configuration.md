@@ -647,9 +647,20 @@ moves and when its row changes. A program that asks for a steady cursor
 mode's cursor and hidden cursors never blink, and nothing blinks in an unfocused
 or covered window or while the system asks for reduced motion. Rex saves `terminal.cursor_blink`
 (`slow`, `normal`, `fast` or `custom`) only when it is not Off, and
-`terminal.cursor_blink_ms` only when it is not 1200. **Copy on selection** and **Primary
-selection** work as described in [Terminal, search, selection and
-clipboard](terminal.md#selection-and-local-history); both default off. Selection
+`terminal.cursor_blink_ms` only when it is not 1200. **Scroll speed** (Settings → Terminal → Scrolling,
+`terminal.scroll_multiplier`, default 1 and omitted at the default) scales terminal
+mouse-wheel and touchpad scrolling from 0.25× to 5×. On every platform a notched
+mouse wheel moves 3 lines per notch at 1×, independent of font size and OS wheel-line
+settings; precise touchpad deltas keep scaling with the cell height and interface
+zoom and follow the multiplier. Local history, copy mode, alternate-screen arrow
+scrolling and mouse-report forwarding all use it, and mouse-report or alternate-screen
+forwarding caps each wheel event at 8 lines. On Linux and Windows, Shift+wheel stays
+local and scrolls vertically; macOS converts Shift+wheel to horizontal before Rune
+receives it. Fractional remainders stay within one destination, and whole notches after
+fractional high-resolution ticks are recovered. Sidebar, Settings and popup scrolling
+keep Rune's own wheel step. **Copy on
+selection** and **Primary selection** work as described in [Terminal, search,
+selection and clipboard](terminal.md#selection-and-local-history); both default off. Selection
 foreground/background each offer Theme, Cell foreground and Cell background; equal
 cell-derived colours use the cell's other colour for legibility. Rounded corners
 are opt-in, preserving existing square selections. **Show key sequence hints**

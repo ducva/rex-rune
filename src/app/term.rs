@@ -24,7 +24,8 @@ use rex_rune::{
     terminal_theme::{TerminalTheme, is_light},
 };
 use rune::{
-    El, LineCap, Mods, Path, Shape, Span, TextEdit, TextStyle, canvas, el, memo, rich, text,
+    El, GesturePhase, LineCap, Mods, Path, Shape, Span, TextEdit, TextStyle, WheelEvent, canvas,
+    el, memo, rich, text,
 };
 use serde_json::json;
 use std::{
@@ -55,6 +56,14 @@ pub struct PendingClaim {
     pub answered: bool,
 }
 
+/// Where a pane's wheel input goes; fractional wheel remainders never cross these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollTarget {
+    CopyMode,
+    Program,
+    Local,
+}
+
 pub struct Term {
     pub connection: Connection,
     pub frame: Option<Arc<Frame>>,
@@ -81,6 +90,7 @@ pub struct Term {
     pub preedit: String,
     pub notice: Option<String>,
     pub scroll: f32,
+    scroll_target: Option<ScrollTarget>,
     /// A button press forwarded to the program, until its release: the gesture keeps going to
     /// the program even if the program stops tracking or Shift goes down mid-drag.
     pub mouse: Option<MouseGesture>,
@@ -340,6 +350,7 @@ impl Term {
             preedit: String::new(),
             notice: None,
             scroll: 0.,
+            scroll_target: None,
             mouse: None,
             mouse_cell: None,
             images: HashMap::new(),
@@ -475,6 +486,7 @@ impl Term {
             self.last_selection_input = None;
             self.copy_wanted = None;
             self.copy_mode_active = None;
+            self.reset_wheel_scroll();
             self.pending_copy_yank = None;
             self.pressed_link = None;
             self.restore_generation = generation;
@@ -484,6 +496,7 @@ impl Term {
             .is_some_and(|epoch| self.copy_ended_epoch >= epoch)
         {
             self.copy_mode_active = None;
+            self.reset_wheel_scroll();
         }
         if let Some(yank) = copy_yank
             && Some((yank.epoch, yank.revision)) != self.last_copy_yank
@@ -849,6 +862,7 @@ impl Term {
             _ => false,
         };
         if is_pty_input && let Some(epoch) = self.copy_mode_active.take() {
+            self.reset_wheel_scroll();
             self.selection_revision = self.selection_revision.wrapping_add(1);
             let _ = self
                 .connection
@@ -959,6 +973,115 @@ impl Term {
 
     pub fn clear_copy_mode_active(&mut self) {
         self.copy_mode_active = None;
+        self.reset_wheel_scroll();
+    }
+
+    fn reset_wheel_scroll(&mut self) {
+        self.scroll = 0.;
+        self.scroll_target = None;
+    }
+
+    /// Whether a wheel turn goes to the program rather than local scrollback.
+    fn wheel_goes_to_program(&self, shift: bool) -> bool {
+        !shift
+            && self.status().live
+            && (self.tracking()
+                || self
+                    .frame
+                    .as_ref()
+                    .is_some_and(|f| f.alt_screen && f.alternate_scroll))
+    }
+
+    pub fn scroll_target(&self, in_copy: bool, shift: bool) -> ScrollTarget {
+        if in_copy {
+            ScrollTarget::CopyMode
+        } else if self.wheel_goes_to_program(shift) {
+            ScrollTarget::Program
+        } else {
+            ScrollTarget::Local
+        }
+    }
+
+    /// Lines to dispatch for one wheel event, keeping the fractional remainder only for the
+    /// same destination. Recovers whole notches Rune reclassified precise after a fractional
+    /// tick run, using the window-scoped calibration passed in, without carrying that memory
+    /// across trackpad gestures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wheel_lines(
+        &mut self,
+        e: &WheelEvent,
+        cell_height: f32,
+        scale: f32,
+        multiplier: f32,
+        in_copy: bool,
+        last_ticked_wheel: &mut Option<(f64, f32)>,
+    ) -> f32 {
+        let target = self.scroll_target(in_copy, e.mods.shift);
+        if self.scroll_target != Some(target) {
+            self.scroll = 0.;
+            self.scroll_target = Some(target);
+        }
+        let effective_dy = e.unrouted_dy.filter(|dy| dy.is_finite()).unwrap_or(e.dy);
+        if e.touch || e.momentum || e.phase == GesturePhase::Began {
+            *last_ticked_wheel = None;
+        }
+        let normal_move = !e.touch && !e.momentum && e.phase == GesturePhase::Moved;
+        let mut ticks = None;
+        if !e.precise && !e.page {
+            if let Some(value) = e.ticks.filter(|ticks| ticks.is_finite()) {
+                ticks = Some(value);
+                if normal_move && value != 0.0 && effective_dy != 0.0 && effective_dy.is_finite() {
+                    let pts_per_tick = (effective_dy / value).abs();
+                    if pts_per_tick.is_finite()
+                        && pts_per_tick > 0.0
+                        && let Some(time) = e.time.filter(|time| time.is_finite())
+                    {
+                        *last_ticked_wheel = Some((time, pts_per_tick));
+                    }
+                }
+            }
+        } else if e.precise
+            && !e.page
+            && e.ticks.is_none()
+            && normal_move
+            && let Some((last_time, pts_per_tick)) = *last_ticked_wheel
+            && pts_per_tick > 0.0
+            && let Some(time) = e.time.filter(|time| time.is_finite())
+        {
+            let dt = time - last_time;
+            if (0.0..=0.5).contains(&dt) {
+                let candidate = effective_dy / pts_per_tick;
+                let magnitude = candidate.abs();
+                let whole = magnitude.round();
+                if whole >= 1.0 && (magnitude - whole).abs() <= 1e-3 {
+                    ticks = Some(candidate.round());
+                    *last_ticked_wheel = Some((time, pts_per_tick));
+                }
+            }
+        }
+        let delta = match ticks {
+            Some(ticks) => ticks * 3.0 * multiplier,
+            None => effective_dy / (cell_height * scale) * multiplier,
+        };
+        if delta.is_finite() {
+            if !self.scroll.is_finite() {
+                self.scroll = 0.;
+            }
+            self.scroll -= delta;
+            if !self.scroll.is_finite() {
+                self.scroll = 0.;
+            }
+        }
+        let lines = if self.scroll.is_finite() {
+            self.scroll.trunc()
+        } else {
+            self.scroll = 0.;
+            0.
+        };
+        if lines != 0. {
+            self.scroll -= lines;
+        }
+        lines
     }
 
     pub fn copy_visible_rows(&self, cell: (f32, f32)) -> Option<u16> {
@@ -983,6 +1106,7 @@ impl Term {
             .max(1);
         self.copy_epoch = epoch;
         self.copy_mode_active = Some(epoch);
+        self.reset_wheel_scroll();
         self.selection = None;
         self.selection_anchor = None;
         self.selecting = false;
@@ -1150,28 +1274,22 @@ impl Term {
         if lines == 0 {
             return;
         }
-        if !shift && self.status().live {
+        if self.wheel_goes_to_program(shift) {
             if self.tracking() {
                 self.send_wheel(at, lines);
                 return;
             }
-            if self
-                .frame
-                .as_ref()
-                .is_some_and(|f| f.alt_screen && f.alternate_scroll)
-            {
-                let key = if lines < 0 { "up" } else { "down" };
-                if let Some(payloads) = keys::synthesize(key) {
-                    // Use ordinary key input so server bindings and terminal key modes apply.
-                    // Match the mouse-report limit for a single large wheel event.
-                    for _ in 0..lines.unsigned_abs().min(8) {
-                        for payload in &payloads {
-                            self.send(Command::Key(payload.clone()));
-                        }
+            let key = if lines < 0 { "up" } else { "down" };
+            if let Some(payloads) = keys::synthesize(key) {
+                // Use ordinary key input so server bindings and terminal key modes apply.
+                // Match the mouse-report limit for a single large wheel event.
+                for _ in 0..lines.unsigned_abs().min(8) {
+                    for payload in &payloads {
+                        self.send(Command::Key(payload.clone()));
                     }
                 }
-                return;
             }
+            return;
         }
         self.send(Command::Scroll(lines as isize));
     }

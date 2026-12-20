@@ -20,7 +20,13 @@ use rex_rune::{
     platform::local::{default_socket_endpoint, env_endpoint},
     settings::{
         Host, HostFilter, NoticePosition, Settings, TabPosition, TerminalThemeChoice,
-        endpoint_label, interface::CloseConfirm, local_host_label, terminal::OptionSides,
+        endpoint_label,
+        interface::CloseConfirm,
+        local_host_label,
+        terminal::{
+            DEFAULT_SCROLL_MULTIPLIER, OptionSides, SCROLL_MULTIPLIER_RANGE,
+            SCROLL_MULTIPLIER_STEP, normalize_scroll_multiplier,
+        },
         validate_host,
     },
     terminal_theme::{TerminalTheme, ThemeDirs, ThemeInfo},
@@ -142,6 +148,10 @@ pub struct Workspace {
     pub slot_drag: Option<super::slots::SlotDrag>,
     pub remote_dispatch: Option<HostId>,
     pub terminals: HashMap<(HostId, String), Term>,
+    /// Last non-precise ticked wheel event's `(time, points per tick)`, for recovering whole
+    /// notches Rune reclassifies precise after a fractional tick run. Window-scoped because
+    /// Rune's wheel precision lock is window-scoped.
+    pub(super) last_ticked_wheel: Option<(f64, f32)>,
     pub panel: Option<Panel>,
     pub(super) ports_watch: Option<super::ports::Watch>,
     pub(super) program_resume_watch: Option<super::program_resume::Watch>,
@@ -514,6 +524,7 @@ impl Workspace {
             hosts: Vec::new(),
             active,
             terminals: HashMap::new(),
+            last_ticked_wheel: None,
             panel: None,
             ports_watch: None,
             program_resume_watch: None,
@@ -4541,6 +4552,24 @@ impl Workspace {
         self.settings.font_size = (self.settings.font_size + delta).clamp(8., 48.);
         self.resize_terminals();
         self.save();
+    }
+
+    /// Step the terminal scroll speed multiplier by one step, staying in range, and save it.
+    pub fn change_scroll_multiplier(&mut self, step: i32) {
+        let least = SCROLL_MULTIPLIER_RANGE.0 / SCROLL_MULTIPLIER_STEP;
+        let most = SCROLL_MULTIPLIER_RANGE.1 / SCROLL_MULTIPLIER_STEP;
+        let current = self.settings.terminal.scroll_multiplier();
+        let steps = current / SCROLL_MULTIPLIER_STEP;
+        let next = match step.signum() {
+            0 => DEFAULT_SCROLL_MULTIPLIER / SCROLL_MULTIPLIER_STEP,
+            1 => ((steps + 1e-3).floor() + 1.).clamp(least, most),
+            _ => ((steps - 1e-3).ceil() - 1.).clamp(least, most),
+        } * SCROLL_MULTIPLIER_STEP;
+        let next = normalize_scroll_multiplier(next);
+        if next != current {
+            self.settings.terminal.scroll_multiplier = next;
+            self.save();
+        }
     }
 
     pub fn finish_drag(&mut self) {

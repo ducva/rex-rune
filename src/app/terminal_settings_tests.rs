@@ -142,6 +142,7 @@ fn the_page_is_headed_cards_in_order_with_a_preview_in_three_of_them() {
         "Colours",
         "Cursor",
         "Keyboard",
+        "Scrolling",
         "Selection",
         "Default shell",
         "Titles",
@@ -247,6 +248,55 @@ fn the_cursor_preview_draws_the_chosen_shape_and_the_choice_is_saved() {
     let saved = Settings::load(&rt.state.settings_path).unwrap();
     assert_eq!(saved.terminal.cursor_style, CursorStyle::Underline);
     assert!(saved.terminal.cursor_force);
+    std::fs::remove_file(&rt.state.settings_path).ok();
+}
+
+#[test]
+fn scroll_speed_steps_saves_omits_the_default_and_stays_in_range() {
+    let mut rt = terminal_settings(|_| {});
+    let value = |rt: &Runtime<Workspace>| rt.state.settings.terminal.scroll_multiplier();
+    let disk = |rt: &Runtime<Workspace>| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&rt.state.settings_path).unwrap()).unwrap()
+    };
+    let shows = |rt: &Runtime<Workspace>, text: &str| {
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.text.as_deref() == Some(text))
+    };
+    reveal(&mut rt, "scroll-speed-larger");
+    settle(&mut rt);
+    assert_eq!(value(&rt), 1.0);
+    assert!(shows(&rt, "1.0×"), "the control names the speed multiplier");
+
+    click(&mut rt, "scroll-speed-larger");
+    settle(&mut rt);
+    assert_eq!(value(&rt), 1.25);
+    assert!(shows(&rt, "1.25×"));
+    assert_eq!(disk(&rt)["terminal"]["scroll_multiplier"], 1.25);
+    assert_eq!(
+        Settings::load(&rt.state.settings_path)
+            .unwrap()
+            .terminal
+            .scroll_multiplier,
+        1.25
+    );
+
+    click(&mut rt, "scroll-speed-smaller");
+    settle(&mut rt);
+    assert_eq!(value(&rt), 1.0);
+    assert!(
+        disk(&rt)["terminal"].get("scroll_multiplier").is_none(),
+        "the default is omitted again"
+    );
+
+    for _ in 0..10 {
+        rt.update(|s, _| s.change_scroll_multiplier(-1));
+    }
+    assert_eq!(value(&rt), 0.25);
+    for _ in 0..40 {
+        rt.update(|s, _| s.change_scroll_multiplier(1));
+    }
+    assert_eq!(value(&rt), 5.0);
     std::fs::remove_file(&rt.state.settings_path).ok();
 }
 
@@ -1477,6 +1527,10 @@ fn terminal_controls_are_indexed_and_reachable_at_minimum_size() {
             ("selection background", "Background", "selection-background"),
             ("rounded corners", "Rounded corners", "selection-rounded"),
             ("key sequence", "Show key sequence hints", "sequence-hints"),
+            ("scroll speed", "Scroll speed", "scroll-speed-larger"),
+            ("wheel", "Scroll speed", "scroll-speed-larger"),
+            ("touchpad", "Scroll speed", "scroll-speed-larger"),
+            ("multiplier", "Scroll speed", "scroll-speed-larger"),
             (
                 "recently used paths",
                 "Show recently used paths",
