@@ -3457,11 +3457,15 @@ fn switch_apps(rt: &mut Runtime<Workspace>) {
     frames(rt);
 }
 
-/// #371: every right-click menu and the second lists behind one close when the window stops
-/// being the front one; what a person may be in the middle of stays.
-#[test]
-fn window_focus_loss_closes_every_context_menu_and_no_other_panel() {
-    let (mut rt, rx) = fixture_at(true, (1280., 800.));
+type MenuIs = fn(&PanelKind) -> bool;
+type OpenMenu = Box<dyn Fn(&mut Workspace)>;
+
+/// Every right-click menu and the second lists behind one (each kind `Panel::is_context_menu`
+/// names), each as (name, its kind, how it opens), over a split workspace with a pinned tab and
+/// a floating pane on an API 13 host, in a focused window. The slot and Workspaces menus open
+/// against their buttons and take the keyboard; the rest leave it where it was, as a
+/// right-click does.
+fn every_context_menu(rt: &mut Runtime<Workspace>) -> Vec<(&'static str, MenuIs, OpenMenu)> {
     let pin = rex_rune::settings::PinnedTab {
         endpoint: rt.state.settings.hosts[1].endpoint.clone(),
         session: "s1".into(),
@@ -3477,21 +3481,49 @@ fn window_focus_loss_closes_every_context_menu_and_no_other_panel() {
         s.settings.pinned_tabs.push(pin.clone());
         s.split_workspace(SplitAxis::Horizontal, tx);
     });
-    frames(&mut rt);
+    frames(rt);
+    // The pane menu acts on the host on screen, whose tab gains a floating pane.
+    rt.update(|s, _| {
+        let model = &mut s.hosts[s.active].model;
+        model.protocol.api_revision = Some(13);
+        let session = model.selected.clone().expect("a session");
+        model.views.get_mut(&session).unwrap().windows[0]
+            .layers
+            .push(
+                serde_json::from_value(json!({
+                    "layer_id": "floating", "kind": "floating", "bounds": [0.15, 0.12, 0.7, 0.7],
+                    "layout": {"block_id": "block:float"},
+                    "blocks": [{"block_id": "block:float", "label": "float"}]
+                }))
+                .unwrap(),
+            );
+    });
     rt.window_focus(true);
-    frames(&mut rt);
+    frames(rt);
     let saved = rt.state.settings.workspaces[0].id.clone();
     let (host, session) = (
         rt.state.active,
         rt.state.model().selected.clone().expect("a session"),
     );
-    type Open = Box<dyn Fn(&mut Workspace)>;
-    type Is = fn(&PanelKind) -> bool;
-    let menus: Vec<(&str, Is, Open)> = vec![
+    vec![
         (
             "pane",
             |k| matches!(k, PanelKind::Pane),
             Box::new(|s| s.pane_menu("block:shared".into(), None)),
+        ),
+        // The second list behind the floating pane's menu, through its one layer row.
+        (
+            "floating layer",
+            |k| matches!(k, PanelKind::Layer),
+            Box::new(|s| {
+                s.pane_menu("block:float".into(), None);
+                let row = s
+                    .entries()
+                    .into_iter()
+                    .find(|e| e.label == "Floating layer…")
+                    .expect("the layer row");
+                s.perform(row.action, &mut rune::Tx::default());
+            }),
         ),
         ("tab", |k| matches!(k, PanelKind::Window), {
             let session = session.clone();
@@ -3540,7 +3572,19 @@ fn window_focus_loss_closes_every_context_menu_and_no_other_panel() {
                 })
             },
         ),
-    ];
+    ]
+}
+
+/// #371: every right-click menu and the second lists behind one close when the window stops
+/// being the front one; what a person may be in the middle of stays.
+#[test]
+fn window_focus_loss_closes_every_context_menu_and_no_other_panel() {
+    let (mut rt, rx) = fixture_at(true, (1280., 800.));
+    let menus = every_context_menu(&mut rt);
+    let (host, session) = (
+        rt.state.active,
+        rt.state.model().selected.clone().expect("a session"),
+    );
     for r in &rx {
         r.try_iter().count();
     }
@@ -3633,6 +3677,127 @@ fn window_focus_loss_closes_every_context_menu_and_no_other_panel() {
         rt.update(|s, tx| s.close_panel(tx));
         frames(&mut rt);
     }
+}
+
+/// The find bar's open queries, and whether its field has the keyboard.
+fn find_bar(rt: &Runtime<Workspace>) -> (Vec<String>, bool) {
+    let queries = rt
+        .state
+        .terminals
+        .values()
+        .filter_map(|t| t.search.as_ref().map(|field| field.text.clone()))
+        .collect();
+    let typing = focused(rt).is_some_and(|path| path.contains("search-field:"));
+    (queries, typing)
+}
+
+/// Open the find bar on the focused pane and search it for "ne".
+fn search_ne(rt: &mut Runtime<Workspace>) {
+    ctrl_shift(rt, 'f');
+    for c in ["n", "e"] {
+        press(rt, Key::Text(c.into()));
+    }
+    assert_eq!(find_bar(rt), (vec!["ne".to_owned()], true));
+}
+
+/// Escape after a menu closed: nothing typed, nothing asked of a server.
+fn sent_nothing(rx: &[flume::Receiver<HostCommand>; 2], name: &str) {
+    for r in rx {
+        let sent: Vec<_> = r
+            .try_iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    HostCommand::Navigate { .. }
+                        | HostCommand::Request { .. }
+                        | HostCommand::NewTerminal { .. }
+                        | HostCommand::Terminal {
+                            command: rex_rune::connection::Command::Key(_),
+                            ..
+                        }
+                )
+            })
+            .collect();
+        assert!(sent.is_empty(), "{name}: {}", sent.len());
+    }
+}
+
+/// #375: Escape closes whichever right-click menu is open before the find bar under it, and
+/// the find bar keeps its query and the keyboard; the next Escape closes the find bar. Most
+/// menus leave the keyboard in the find bar while they are open. The slot and Workspaces
+/// menus, opened here without a press on their buttons, hold it as modals and hand it back.
+#[test]
+fn escape_closes_every_context_menu_before_the_find_bar() {
+    let count = every_context_menu(&mut fixture_at(true, (1280., 800.)).0).len();
+    for index in 0..count {
+        let (mut rt, rx) = fixture_at(true, (1280., 800.));
+        let (name, is, open) = every_context_menu(&mut rt).swap_remove(index);
+        search_ne(&mut rt);
+        for r in &rx {
+            r.try_iter().count();
+        }
+        rt.update(|s, _| open(s));
+        frames(&mut rt);
+        assert!(
+            rt.state.panel.as_ref().is_some_and(|p| is(&p.kind)),
+            "the {name} menu did not open"
+        );
+        assert!(has(&rt, "menu-surface"), "{name}");
+        let modal = matches!(name, "slot" | "workspace");
+        assert_eq!(find_bar(&rt), (vec!["ne".to_owned()], !modal), "{name}");
+
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.panel.is_none(), "Escape left the {name} menu open");
+        assert_eq!(
+            find_bar(&rt),
+            (vec!["ne".to_owned()], true),
+            "the find bar under the {name} menu"
+        );
+        press(&mut rt, Key::Text("w".into()));
+        assert_eq!(find_bar(&rt), (vec!["new".to_owned()], true), "{name}");
+        press(&mut rt, Key::Escape);
+        assert_eq!(find_bar(&rt), (vec![], false), "{name}: the next Escape");
+        assert_eq!(focused(&rt), None, "{name}");
+        sent_nothing(&rx, name);
+    }
+}
+
+/// #375: the same order for a pinned tab's menu opened by a right-click on its pill.
+#[test]
+fn escape_closes_a_pinned_tab_menu_before_the_find_bar() {
+    let (mut rt, rx) = fixture_at(true, (1024., 700.));
+    let pin = rex_rune::settings::PinnedTab {
+        endpoint: rt.state.settings.hosts[1].endpoint.clone(),
+        session: "s1".into(),
+        window: "w".into(),
+        label: "Tab 1".into(),
+    };
+    rt.update(|s, _| s.settings.pinned_tabs.push(pin));
+    for _ in 0..40 {
+        rt.frame(1. / 60.);
+    }
+    rt.window_focus(true);
+    frames(&mut rt);
+    search_ne(&mut rt);
+    let field = focused(&rt);
+    for r in &rx {
+        r.try_iter().count();
+    }
+    secondary_click(&mut rt, "pinned-tab:0");
+    assert!(
+        rt.state
+            .panel
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, PanelKind::Pinned(_)))
+    );
+    assert_eq!(focused(&rt), field, "the right-click left the keyboard");
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.panel.is_none());
+    assert_eq!(find_bar(&rt), (vec!["ne".to_owned()], true));
+    assert_eq!(focused(&rt), field);
+    press(&mut rt, Key::Escape);
+    assert_eq!(find_bar(&rt), (vec![], false));
+    sent_nothing(&rx, "pinned tab");
 }
 
 /// #357: a slot's selected tab follows a title that moves it, in that slot only, and not

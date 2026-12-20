@@ -388,12 +388,34 @@ pub fn list_key(s: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+/// Escape in the find bar while a right-click menu is open. A menu the pointer opened leaves
+/// the keyboard where it was, and the find bar is the one field that can have it then: every
+/// other field is in a panel, which a menu replaces. The menu is on top, so it closes first and
+/// the find bar keeps its query and the keyboard; the next Escape closes the find bar (#375).
+/// Held, the key's repeats close nothing more.
+fn escape_context_menu(s: &mut Workspace, ev: &KeyEvent, tx: &Tx) -> bool {
+    if ev.key != Key::Escape || !s.panel.as_ref().is_some_and(|p| p.is_context_menu()) {
+        return false;
+    }
+    let identity = Input {
+        repeat: false,
+        ..Input::from_tx(ev, tx)
+    }
+    .identity();
+    s.bindings.consumed.insert(identity, true);
+    s.cancel_panel_quiet();
+    true
+}
+
 /// Keys a terminal's search field takes: Enter selects the next older match and Shift+Enter
-/// the next newer one; Escape closes the search.
+/// the next newer one; Escape closes an open right-click menu first, then the search.
 pub fn search_key(s: &mut Workspace, key: &(HostId, String), ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.clear_focus_history_walk();
     s.last_keypress = Some(std::time::Instant::now());
     if global_key(s, ev, tx) {
+        return true;
+    }
+    if escape_context_menu(s, ev, tx) {
         return true;
     }
     match ev.key {
