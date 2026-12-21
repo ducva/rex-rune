@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- **Reorder hosts in the sidebar.** Drag a host's header to move it and its sessions among the other hosts, with the same 4 pt slop, insertion bar and Escape as dragging a session; in **By state**, drag its row under **Machines**. **Move up** and **Move down** in a host's right-click menu, and **Move host … up** and **Move host … down** in Commands, move it one place. Offline and shared hosts move too. The order is the order of `hosts` in `workspace.json`: it is saved on this computer, survives a restart, and is never sent to a server or to Rex's shared host list. With hosts hidden by the sidebar's filter, a move passes only the hosts shown, and the hidden ones keep their order among the rest. Thanks to [@dousherve](https://github.com/dousherve) for the contribution.
+
 ### Fixed
+
+- **A host added and a list reordered in one save keep their places.** When a saved list (hosts, pinned tabs or workspaces) gained an item and was reordered before the next save, the new item could be written next to the wrong neighbour. Thanks to [@dousherve](https://github.com/dousherve) for the contribution.
 
 - **App icon choice reaches the KDE Plasma panel on package installs ([#476](https://github.com/shuv1337/rex-rune/issues/476)).** Package installs keep the launcher in a system data directory, so choosing a non-default app icon in Settings now writes a marked per-user override from that launcher, and a saved non-default icon also creates it at startup without choosing it again. The override refreshes on icon changes and on startup so package updates to `Exec=`, `Comment=` and similar fields stay visible instead of permanently shadowed (on Nix, after `nix profile upgrade`, the override refreshes on the next launch). Switching back to Shell removes the marked override so the package's own icon shows, and a managed override is removed if its package launcher disappears or no longer uses a Rex Rune icon. Existing unmarked per-user launchers are still updated in place, and custom icon names and symlinks are left alone. Creating or updating the icon theme emits KDE's `org.kde.KIconLoader.iconChanged(0)` session-bus signal off the UI thread, so a running Plasma panel reloads the chosen icon without a relaunch. Thanks to [@aptinio](https://github.com/aptinio) for the report.
 

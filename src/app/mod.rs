@@ -442,7 +442,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || terminals_changed
         || server_changed
         || appearance_changed;
-    changed |= s.sync_rearrange() | s.end_switcher_drag_outside(tx);
+    changed |= s.sync_rearrange() | s.end_pointer_drag_outside(tx);
     if let Some(panel) = &mut s.panel
         && std::mem::take(&mut panel.reveal)
     {

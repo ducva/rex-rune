@@ -56,6 +56,8 @@ mod header_fading_tests;
 mod home_tests;
 #[path = "host_filter_tests.rs"]
 mod host_filter_tests;
+#[path = "host_order_tests.rs"]
+mod host_order_tests;
 #[path = "ime_tests.rs"]
 mod ime_tests;
 #[path = "independent_tab_tests.rs"]
@@ -678,6 +680,8 @@ fn host_menu_rows_online_and_offline() {
             ("New session".to_owned(), String::new(), true),
             ("Default shell…".to_owned(), "zsh".to_owned(), true),
             ("Edit host…".to_owned(), String::new(), true),
+            ("Move up".to_owned(), String::new(), false),
+            ("Move down".to_owned(), String::new(), true),
             ("Remove host…".to_owned(), String::new(), true),
         ]
     );
@@ -692,6 +696,8 @@ fn host_menu_rows_online_and_offline() {
             ("Retry connection".to_owned(), String::new(), true),
             ("Default shell…".to_owned(), String::new(), true),
             ("Edit host…".to_owned(), String::new(), true),
+            ("Move up".to_owned(), String::new(), true),
+            ("Move down".to_owned(), String::new(), false),
             ("Remove host…".to_owned(), String::new(), true),
         ]
     );

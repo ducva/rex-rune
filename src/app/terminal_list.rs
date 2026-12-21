@@ -174,7 +174,8 @@ pub fn list(s: &Workspace, mut list: El) -> (El, usize, usize) {
     let mut hidden = 0;
     for (index, count) in counts.into_iter().enumerate() {
         if s.host_visible_in_sidebar(index) {
-            machines = machines.child(host_header(s, index, Some(count)));
+            let header = host_header(s, index, Some(count));
+            machines = machines.child(super::drag::host(s, index, header));
         } else {
             hidden += 1;
         }
