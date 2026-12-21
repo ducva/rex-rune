@@ -11,7 +11,7 @@ use super::{
 };
 use rex_rune::{
     connection::{
-        DEFAULT_TAB_LABEL, HostCommand, HumanClose, LayoutDrop, TRANSFER_WINDOW_MIN_API_REVISION,
+        HostCommand, HumanClose, LayoutDrop, TRANSFER_WINDOW_MIN_API_REVISION,
         perform::sanitize_text, quiet_close::Closing,
     },
     settings::MutedTab,
@@ -546,7 +546,7 @@ impl Workspace {
             ("Close tab…", TabAction::Close, connected, 3 + after),
         ]);
         for (label, action, enabled, section) in rows {
-            // On screen, New tab is the toolbar's: it starts in the focused pane's directory.
+            // On screen, New tab is the toolbar's: it acts on the active session and focused pane.
             let intent = if action == TabAction::New && self.tab_on_screen(target) {
                 Intent::NewWindow
             } else {
@@ -758,16 +758,7 @@ impl Workspace {
                 let from = self
                     .tab_window(&target)
                     .and_then(|w| w.focused_block_id.clone());
-                let layout = self.new_terminal(target.host);
-                let payload =
-                    json!({"window_label": DEFAULT_TAB_LABEL, "layout": layout, "focus": true});
-                self.open_terminal(
-                    target.host,
-                    "session.new_window",
-                    payload,
-                    &target.session,
-                    from.as_deref(),
-                );
+                self.open_new_tab(target.host, &target.session, from.as_deref(), None);
             }
             TabAction::CloseOthers => {
                 let others: Vec<&String> =

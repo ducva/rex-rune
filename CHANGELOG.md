@@ -4,10 +4,11 @@
 
 ### Added
 
+- **Configurable working directory for new tabs ([#478](https://github.com/shuv1337/rex-rune/issues/478)).** Settings → Terminal → Tabs adds **New tab working directory** (`terminal.new_tab_cwd`), defaulting to **Inherit focused pane** (omitted from `workspace.json`), with **Home directory (~)** (`"home"`, omitting `cwd` so local and remote Rex servers start in their user's home directory) and **Custom directory** (`"custom"`, using `terminal.new_tab_cwd_path` and falling back to the server's home when blank). It applies to `client.tab.new`, the toolbar `+` button, Commands, slot menus and tab menus, while pane splits (`pane.split`) always continue inheriting the source pane's working directory. `client.tab.new` also accepts an optional `{"cwd": "..."}` keybinding argument that overrides the setting. Thanks to Meni Yakove ([@myakove](https://github.com/myakove)) for the request.
+
 - **Optional tab wrapping within a session ([#479](https://github.com/shuv1337/rex-rune/issues/479)).** Turn on **Wrap tab navigation** in Settings → Interface → Sidebar and tabs to cycle past the last tab with Next tab or past the first with Previous tab. It is off by default and stays within the current session. Thanks to [@rollsrobby](https://github.com/rollsrobby) for the suggestion.
 
 - **Reorder hosts in the sidebar.** Drag a host's header to move it and its sessions among the other hosts, with the same 4 pt slop, insertion bar and Escape as dragging a session; in **By state**, drag its row under **Machines**. **Move up** and **Move down** in a host's right-click menu, and **Move host … up** and **Move host … down** in Commands, move it one place. Offline and shared hosts move too. The order is the order of `hosts` in `workspace.json`: it is saved on this computer, survives a restart, and is never sent to a server or to Rex's shared host list. With hosts hidden by the sidebar's filter, a move passes only the hosts shown, and the hidden ones keep their order among the rest. Thanks to [@dousherve](https://github.com/dousherve) for the contribution.
-
 ### Fixed
 
 - **A host added and a list reordered in one save keep their places.** When a saved list (hosts, pinned tabs or workspaces) gained an item and was reordered before the next save, the new item could be written next to the wrong neighbour. Thanks to [@dousherve](https://github.com/dousherve) for the contribution.
