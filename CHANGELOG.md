@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **App icon choice reaches the KDE Plasma panel on package installs ([#476](https://github.com/shuv1337/rex-rune/issues/476)).** Package installs keep the launcher in a system data directory, so choosing a non-default app icon in Settings now writes a marked per-user override from that launcher, and a saved non-default icon also creates it at startup without choosing it again. The override refreshes on icon changes and on startup so package updates to `Exec=`, `Comment=` and similar fields stay visible instead of permanently shadowed (on Nix, after `nix profile upgrade`, the override refreshes on the next launch). Switching back to Shell removes the marked override so the package's own icon shows, and a managed override is removed if its package launcher disappears or no longer uses a Rex Rune icon. Existing unmarked per-user launchers are still updated in place, and custom icon names and symlinks are left alone. Creating or updating the icon theme emits KDE's `org.kde.KIconLoader.iconChanged(0)` session-bus signal off the UI thread, so a running Plasma panel reloads the chosen icon without a relaunch. Thanks to [@aptinio](https://github.com/aptinio) for the report.
+
 ## 0.23.1 - 2026-12-20
 
 Rex Rune 0.23.1 adds terminal scroll speed and 3-line mouse-wheel steps, background blur on Linux, Activity filters in By state and Keep tabs in toolbar, Antigravity in Integrations, and automatic closing of disposable `--exec` sessions. It also makes the first switch to a remote session faster without a Reconnecting strip, stops repeated terminal reports from keeping the UI thread busy, fixes compact pane outlines and large Kitty image flicker, closes right-click menus before the find bar on Escape, builds on musl and Alpine, and updates locked dependencies for security.

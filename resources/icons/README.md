@@ -20,9 +20,15 @@ acceptable to the icon's owner, or replace these files.
 The client uses the selected SVG directly in Settings, About, first launch and empty
 panes, and renders a 256 px PNG in memory for Rune's window icon API. Shell is the
 default. On Linux, selecting a tile also updates the standard per-user launcher's
-icon in the user's scalable `hicolor` theme while leaving system launchers, symlinks
-and custom icons alone. `scripts/install-desktop.sh` copies the native-size PNG files
-into the user's `hicolor` icon theme under the application ID `dev.shuv.rex-rune`.
+icon in the user's scalable `hicolor` theme; unmarked per-user launchers are updated
+in place, while symlinks and custom icons are left alone. On a package install,
+choosing a non-default icon creates a marked per-user override from the system
+launcher that refreshes on icon changes and at startup (on Nix, after
+`nix profile upgrade`, on the next launch), and choosing Shell removes it so the
+package's own icon shows. KDE Plasma is notified to reload its icon theme through
+`org.kde.KIconLoader.iconChanged(0)`. `scripts/install-desktop.sh` copies the
+native-size PNG files into the user's `hicolor` icon theme under the application ID
+`dev.shuv.rex-rune`.
 
 Source ICNS SHA-256: `d28fc64c3e6f6919d0c69e99056b7234b549ad6d88bd457404d9402833e0e1ed`.
 
