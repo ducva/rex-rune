@@ -182,6 +182,12 @@ pub struct InterfaceConfig {
         deserialize_with = "lenient_bool"
     )]
     pub keep_tabs_in_toolbar: bool,
+    /// Wrap Next tab and Previous tab within the current session.
+    #[serde(
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "lenient_bool"
+    )]
+    pub wrap_tab_navigation: bool,
     /// Switch the By state sidebar from All Tabs to Activity (one row per reporting pane).
     #[serde(
         skip_serializing_if = "std::ops::Not::not",
@@ -307,6 +313,7 @@ impl Default for InterfaceConfig {
             close_confirm: CloseConfirm::default(),
             undo_close: UndoClose::default(),
             keep_tabs_in_toolbar: false,
+            wrap_tab_navigation: false,
             sidebar_activity: false,
             activity_grouping: super::ActivityView::default(),
             hide_idle_tabs: false,
@@ -977,7 +984,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_activity_and_keep_tabs_in_toolbar_default_off_omit_defaults_and_merge() {
+    fn sidebar_and_tab_preferences_default_off_omit_defaults_and_merge() {
         use crate::settings::{ActivityView, TabPosition};
         for value in [
             json!({}),
@@ -985,6 +992,7 @@ mod tests {
             json!({
                 "interface": {
                     "keep_tabs_in_toolbar": false,
+                    "wrap_tab_navigation": "yes",
                     "sidebar_activity": "yes",
                     "activity_grouping": "future",
                     "hide_idle_tabs": 0,
@@ -994,6 +1002,7 @@ mod tests {
         ] {
             let settings: Settings = serde_json::from_value(value).unwrap();
             assert!(!settings.interface.keep_tabs_in_toolbar);
+            assert!(!settings.interface.wrap_tab_navigation);
             assert!(!settings.interface.sidebar_activity);
             assert_eq!(settings.interface.activity_grouping, ActivityView::Priority);
             assert!(!settings.interface.hide_idle_tabs);
@@ -1001,6 +1010,7 @@ mod tests {
             let encoded = serde_json::to_value(&settings).unwrap();
             for key in [
                 "keep_tabs_in_toolbar",
+                "wrap_tab_navigation",
                 "sidebar_activity",
                 "activity_grouping",
                 "hide_idle_tabs",
@@ -1022,6 +1032,7 @@ mod tests {
             a.interface.hide_idle_activity = true;
             b.set_tab_position(TabPosition::ByState);
             b.interface.hide_idle_tabs = true;
+            b.interface.wrap_tab_navigation = true;
             if toolbar_first {
                 a.save_merged(&path).unwrap();
                 b.save_merged(&path).unwrap();
@@ -1031,6 +1042,7 @@ mod tests {
             }
             let saved = Settings::load(&path).unwrap();
             assert!(saved.interface.keep_tabs_in_toolbar);
+            assert!(saved.interface.wrap_tab_navigation);
             assert!(saved.interface.sidebar_activity);
             assert_eq!(saved.interface.activity_grouping, ActivityView::Session);
             assert!(saved.interface.hide_idle_tabs);
