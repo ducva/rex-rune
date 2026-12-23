@@ -12,6 +12,8 @@
 
 - **Git branch drawing symbols rendered as sprites ([#487](https://github.com/shuv1337/rex-rune/issues/487), [#489](https://github.com/shuv1337/rex-rune/pull/489), [#495](https://github.com/shuv1337/rex-rune/issues/495)).** Rex Rune now draws the 62 Kitty Git branch drawing symbols (U+F5D0 to U+F60D) as crisp device-pixel sprites in the terminal rather than falling back to font glyphs, with merged junction canvases and simplified branch sprite representation. Thanks to Meni Yakove ([@myakove](https://github.com/myakove)) for the request and Rabin Yasharzadehe ([@rabin-io](https://github.com/rabin-io)) for the follow-up simplification and tests.
 
+- **niri rules for Background opacity and blur ([#493](https://github.com/shuv1337/rex-rune/issues/493)).** The configuration guide documents niri 26.04 window rules for a solid colour behind the focused window, blur that stays on when Background blur is off, and wallpaper-only blur (`xray`), and marks niri 26.04 as checked. Thanks to [@JimiSmith](https://github.com/JimiSmith) for the notes and testing.
+
 ### Fixed
 
 - **A host added and a list reordered in one save keep their places.** When a saved list (hosts, pinned tabs or workspaces) gained an item and was reordered before the next save, the new item could be written next to the wrong neighbour. Thanks to [@dousherve](https://github.com/dousherve) for the contribution.

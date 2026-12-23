@@ -363,8 +363,49 @@ request.
 | --- | --- |
 | KDE Plasma (Wayland) | Blurs on request. Strength and noise are KDE's: System Settings → Desktop Effects → Blur. If that effect is off, the switch is dimmed. Checked on KWin 6.8.4. |
 | Hyprland 0.56 and later | Blurs on request with `decoration.blur` from your Hyprland config. Hyprland also blurs translucent windows that ask for nothing, so with the setting off Rex is still blurred unless a rule says otherwise: `hl.window_rule({ match = { class = "^dev\\.shuv\\.rex-rune$" }, no_blur = true })`. That rule also stops the blur Rex asks for. With `decoration.blur.enabled` off nothing is blurred, though the switch stays available. Hyprland marks every window tiled, so Rex's window is square there. Checked on Hyprland 0.57.2. |
+| niri 26.04 and later | Blurs on request, with the strength from the `blur` section of your niri config. A window rule with `blur true` blurs Rex even with the setting off, and by default only the wallpaper is blurred. See the three niri notes below for that and for a solid colour behind the focused window. Checked on niri 26.04. |
 | labwc, sway, X11 | No blur protocol: the switch is dimmed. Checked on labwc 0.20.3. |
-| GNOME 51 and later, niri 26.04 and later, COSMIC 1.11 and later | Offer the protocol, so the switch should work. Not checked yet. |
+| GNOME 51 and later, COSMIC 1.11 and later | Offer the protocol, so the switch should work. Not checked yet. |
+
+**On niri, a solid colour shows through the focused window.** Niri draws its
+focus ring and border as a filled rectangle behind any window that draws its own
+frame, as Rex does, even with `prefer-no-csd` on. A translucent Rex window then
+shows that rectangle. This rule draws them only around the window:
+
+```kdl
+window-rule {
+    match app-id=r#"^dev\.shuv\.rex-rune$"#
+    draw-border-with-background false
+}
+```
+
+**On niri, the window stays blurred with Background blur off.** A window rule
+with `background-effect { blur true; }` that matches Rex blurs it whether or not
+Rex asks. Exclude Rex from that rule so the switch decides. `blur false` is not
+the same: it also stops the blur Rex asks for.
+
+For example, if an existing rule blurs every window:
+
+```kdl
+window-rule {
+    exclude app-id=r#"^dev\.shuv\.rex-rune$"#
+    background-effect {
+        blur true
+    }
+}
+```
+
+**On niri, the blur shows only the wallpaper, not the windows underneath.**
+That is niri's default, called xray. Turn it off for Rex with a rule of its own:
+
+```kdl
+window-rule {
+    match app-id=r#"^dev\.shuv\.rex-rune$"#
+    background-effect {
+        xray false
+    }
+}
+```
 
 **Window buttons** on Linux follow the desktop's button layout; there is no setting
 in Rex. The toolbar ends in Close alone by default. Where the desktop's Settings
